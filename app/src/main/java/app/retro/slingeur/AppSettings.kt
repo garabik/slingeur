@@ -41,11 +41,29 @@ object SlingboxType {
     const val KEY_SLINGER_SERVER = "slinger_server"
     fun isSlingerServer(key: String): Boolean = key == KEY_SLINGER_SERVER
 
+    // Not a real Slingbox (or any kind of box) at all: a single static
+    // HTTP GET of a standard, unencrypted ASF stream (e.g. a plain .asf
+    // file muxed with ffmpeg) from an arbitrary caller-supplied URL -- see
+    // SlingboxProfile.httpTestStreamUrl and SlingboxClient.
+    // openHttpTestStream(). For exercising A/V sync behavior against a
+    // known-content test pattern (a rotating dial with beeps, etc.)
+    // without needing a live box at all. isSolo=false for the same reason
+    // as Slinger server: the box's own native Solo/ProHD protocol is
+    // never involved. No login/control channel is opened either (same as
+    // Slinger server), so this also needs no explicit guarding at most of
+    // the other call sites that already check isSlingerServer -- keepAlive/
+    // logout/closeControl are already safe no-ops with no control socket
+    // ever established; only sendIr (nothing meaningful to send IR to)
+    // needs its own check, same place the isSlingerServer one lives.
+    const val KEY_HTTP_TEST_STREAM = "http_test_stream"
+    fun isHttpTestStream(key: String): Boolean = key == KEY_HTTP_TEST_STREAM
+
     val OPTIONS = listOf(
         Option("solo_pro_prohd", "Solo/Pro/ProHD", true),
         Option("350_500_m1_m2", "350/500/M1/M2 (untested)", false),
         Option("240", "240 (untested)", false),
-        Option(KEY_SLINGER_SERVER, "Slinger server", false)
+        Option(KEY_SLINGER_SERVER, "Slinger server", false),
+        Option(KEY_HTTP_TEST_STREAM, "HTTP test stream", false)
     )
 
     fun isSolo(key: String): Boolean = OPTIONS.firstOrNull { it.key == key }?.isSolo ?: true
@@ -119,7 +137,12 @@ data class SlingboxProfile(
     val videoBandwidth: Int,
     val videoSmoothness: Int,
     val iframeRate: Int,
-    val audioBitRate: Int
+    val audioBitRate: Int,
+    // Only meaningful for slingboxType == SlingboxType.KEY_HTTP_TEST_STREAM
+    // -- the full http:// URL of a static ASF stream (e.g. a plain .asf
+    // file) to GET and demux instead of talking to a real box at all. See
+    // SlingboxType.KEY_HTTP_TEST_STREAM's own comment.
+    val httpTestStreamUrl: String
 )
 
 /**
@@ -178,6 +201,7 @@ object AppSettings {
         val videoSmoothness: Int,
         val iframeRate: Int,
         val audioBitRate: Int,
+        val httpTestStreamUrl: String,
         val slingboxType: String,
         val aspectRatio: String,
         val videoDecoder: String,
@@ -228,6 +252,7 @@ object AppSettings {
             videoSmoothness = box?.videoSmoothness ?: 1,
             iframeRate = box?.iframeRate ?: 15,
             audioBitRate = box?.audioBitRate ?: 64,
+            httpTestStreamUrl = box?.httpTestStreamUrl ?: "",
             slingboxType = box?.slingboxType ?: "solo_pro_prohd",
             aspectRatio = p.getString(KEY_ASPECT_RATIO, "16:9") ?: "16:9",
             videoDecoder = p.getString(KEY_VIDEO_DECODER, "auto") ?: "auto",
@@ -295,7 +320,8 @@ object AppSettings {
                         videoBandwidth = o.optInt("videoBandwidth", 500),
                         videoSmoothness = o.optInt("videoSmoothness", 1),
                         iframeRate = o.optInt("iframeRate", 15),
-                        audioBitRate = o.optInt("audioBitRate", 64)
+                        audioBitRate = o.optInt("audioBitRate", 64),
+                        httpTestStreamUrl = o.optString("httpTestStreamUrl", "")
                     )
                 )
             }
@@ -319,7 +345,8 @@ object AppSettings {
             videoBandwidth = p.getInt(KEY_VIDEO_BANDWIDTH, 500),
             videoSmoothness = p.getInt(KEY_VIDEO_SMOOTHNESS, 1),
             iframeRate = p.getInt(KEY_IFRAME_RATE, 15),
-            audioBitRate = p.getInt(KEY_AUDIO_BIT_RATE, 64)
+            audioBitRate = p.getInt(KEY_AUDIO_BIT_RATE, 64),
+            httpTestStreamUrl = ""
         )
         val boxes = listOf(migrated)
         saveBoxes(context, boxes)
@@ -344,6 +371,7 @@ object AppSettings {
             o.put("videoSmoothness", b.videoSmoothness)
             o.put("iframeRate", b.iframeRate)
             o.put("audioBitRate", b.audioBitRate)
+            o.put("httpTestStreamUrl", b.httpTestStreamUrl)
             arr.put(o)
         }
         prefs(context).edit().putString(KEY_BOXES_JSON, arr.toString()).apply()

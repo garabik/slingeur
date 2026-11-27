@@ -510,13 +510,53 @@ class SlingboxClient(
      */
     fun openHttpVideoStream(path: String = "/slingbox"): StreamStart {
         log("Connecting to Slinger server stream ...")
+        return connectAndParseAsfOverHttp(host, port, path)
+    }
+
+    /**
+     * "HTTP test stream" mode: not a box, or any server that talks to one,
+     * at all -- just a single HTTP GET of a plain, static, standard ASF
+     * stream (e.g. a .asf file muxed with ffmpeg) from an arbitrary
+     * caller-supplied URL, for exercising A/V sync behavior against known
+     * content without needing a live box. Shares all the actual ASF-over-
+     * HTTP mechanics with [openHttpVideoStream] (see
+     * [connectAndParseAsfOverHttp]) -- the only difference is where the
+     * host/port/path come from: this client's own [host]/[port]
+     * (meaningless here -- there is no box) vs. parsed out of [url]
+     * itself. [password] is unused here, same as the Slinger server case,
+     * and likewise no control channel is ever opened (no login, no
+     * keepalive, no [sendKeycode] -- see [sendHttpIrCommand]'s own doc for
+     * why that doesn't need special-casing elsewhere).
+     */
+    fun openHttpTestStream(url: String): StreamStart {
+        log("Connecting to HTTP test stream ...")
+        val uri = java.net.URI(url)
+        require(uri.scheme == null || uri.scheme.equals("http", ignoreCase = true)) {
+            "Only http:// URLs are supported, got: $url"
+        }
+        val targetHost = uri.host ?: throw IllegalArgumentException("URL has no host: $url")
+        val targetPort = if (uri.port > 0) uri.port else 80
+        val rawPath = uri.rawPath?.ifEmpty { "/" } ?: "/"
+        val path = if (uri.rawQuery != null) "$rawPath?${uri.rawQuery}" else rawPath
+        return connectAndParseAsfOverHttp(targetHost, targetPort, path)
+    }
+
+    /**
+     * Shared by [openHttpVideoStream] and [openHttpTestStream]: a plain
+     * HTTP/1.1 GET of [path] from [targetHost]:[targetPort], then parses
+     * whatever comes back (after the HTTP response headers) as a
+     * standard, unencrypted ASF header -- the same format
+     * [parseStandardAsfPacket] already handles for the untested
+     * 350/500/M1/M2 and 240 box types.
+     */
+    private fun connectAndParseAsfOverHttp(targetHost: String, targetPort: Int, path: String): StreamStart {
         val s = Socket()
         s.tcpNoDelay = true
-        s.connect(InetSocketAddress(host, port), 15_000)
+        s.connect(InetSocketAddress(targetHost, targetPort), 15_000)
         s.soTimeout = 20_000
         streamSocket = s
         val input = s.getInputStream()
-        val request = "GET $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: keep-alive\r\n\r\n"
+        val request = "GET $path HTTP/1.1\r\nHost: $targetHost:$targetPort\r\nConnection: keep-alive\r\n\r\n"
         s.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
         s.getOutputStream().flush()
         skipHttpResponseHeaders(input)
