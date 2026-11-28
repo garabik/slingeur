@@ -240,6 +240,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // count near its one call site, since that's the unit
     // CodecInputPump actually counts in.
     private val AUDIO_PENDING_DROP_TARGET_SEC = 2.0
+    // Watchdog thresholds for detecting a wedged audio decoder (see
+    // restartAudioCodec()'s own comment) -- how high audioPump's
+    // pendingCount must sit, and for how long continuously, before this is
+    // treated as "the codec stopped responding" rather than ordinary
+    // async depth or a brief, self-resolving backlog. Comfortably above
+    // normal pipeline depth (0-2) and comfortably below
+    // dropOldestIfExceeding()'s own cap (~62 chunks at 32kHz for
+    // AUDIO_PENDING_DROP_TARGET_SEC=2.0), so this fires well before that
+    // cap would otherwise mask a genuinely wedged codec behind a
+    // steady-looking, capped number.
+    private val AUDIO_PUMP_STUCK_THRESHOLD = 20
+    private val AUDIO_PUMP_STUCK_TIMEOUT_MS = 4000L
     private val clockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
     private val debugTick = object : Runnable {
         override fun run() {
@@ -380,6 +392,37 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             if (!avOffsetSec.isNaN() && kotlin.math.abs(avOffsetSec) > 1.5 && now - lastResyncAtMs > 3000 && pumpsSettled) {
                 resyncRequested = true
             }
+            // Watchdog for a wedged audio decoder -- see
+            // restartAudioCodec()'s own comment for why this is a
+            // different failure mode from pumpsSettled's own "just
+            // backlogged" case above, and needs an actual restart rather
+            // than more resyncing/pacing. AUDIO_PUMP_STUCK_TIMEOUT_MS of
+            // continuous elevation, not just one high reading, so an
+            // ordinary brief backlog spike (which drains back down well
+            // within that window in every healthy case seen so far) can't
+            // trip this.
+            val aPendingNow = audioPump?.pendingCount ?: 0
+            if (aPendingNow > AUDIO_PUMP_STUCK_THRESHOLD) {
+                if (audioPumpStuckSinceMs == 0L) {
+                    audioPumpStuckSinceMs = now
+                } else if (now - audioPumpStuckSinceMs > AUDIO_PUMP_STUCK_TIMEOUT_MS && !audioRestartRequested) {
+                    android.util.Log.d(
+                        "SlingboxPlayer",
+                        "[audio] pump stuck at %d pending for %dms, requesting restart".format(
+                            aPendingNow, now - audioPumpStuckSinceMs
+                        )
+                    )
+                    audioRestartRequested = true
+                    // Reset now rather than waiting for the restart to
+                    // actually run (on the session thread, possibly a tick
+                    // or two later) -- otherwise this would keep
+                    // re-evaluating true and logging/flagging again every
+                    // tick in between.
+                    audioPumpStuckSinceMs = 0L
+                }
+            } else {
+                audioPumpStuckSinceMs = 0L
+            }
             // Slow drift correction for a steady (not necessarily stall-
             // sized anymore -- see above) bias -- e.g. a fixed output-
             // latency mismatch between the video and audio pipelines on a
@@ -444,16 +487,26 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // point where that residual is actually zero.
                     val measuredOffsetUs = (avOffsetSec * 1_000_000.0).toLong()
                     val step = (measuredOffsetUs * 0.18).toLong().coerceIn(-25_000L, 25_000L)
-                    // Capped at +300ms (audio-delay side) / -1.5s
+                    // Capped at +600ms (audio-delay side) / -1.5s
                     // (video-delay side) -- see this field's own class-level
                     // comment for why audio's side has a real
                     // buffer-starvation ceiling of its own and video's
-                    // doesn't. A gap larger than 1.5s (confirmed in practice,
-                    // logcat8.txt: -1.7 to -2s, and once -4.7s) can't be
-                    // fully closed by this alone -- it'll climb to the cap
-                    // and stop there, leaving a residual -- but that's still
-                    // strictly better than never climbing at all.
-                    pacer.audioScheduleCorrectionUs = (pacer.audioScheduleCorrectionUs + step).coerceIn(-1_500_000L, 300_000L)
+                    // doesn't. Raised from +300ms: confirmed in practice
+                    // (logcat5.txt) as still pinned at +300ms for 20+
+                    // seconds straight with pumpsSettled true nearly the
+                    // whole time (so not gate-blocked, genuinely capped) --
+                    // the real bias at some bitrates needs more than 300ms
+                    // to close. +600ms is a deliberate further experiment,
+                    // not a known-safe value -- watch logcat for
+                    // AudioFlinger "BUFFER TIMEOUT" / AudioTrack "disabled
+                    // due to previous underrun" if audio glitches at this
+                    // setting. A gap larger than 1.5s (confirmed in
+                    // practice, logcat8.txt: -1.7 to -2s, and once -4.7s)
+                    // still can't be fully closed by this alone -- it'll
+                    // climb to the cap and stop there, leaving a residual --
+                    // but that's still strictly better than never climbing
+                    // at all.
+                    pacer.audioScheduleCorrectionUs = (pacer.audioScheduleCorrectionUs + step).coerceIn(-1_500_000L, 600_000L)
                 }
             }
             // Separate from both branches above and deliberately not gated
@@ -528,6 +581,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     @Volatile private var resyncRequested = false
+    // Set by debugTick's own watchdog (see its own comment) when
+    // audioPump's pendingCount has stayed elevated for too long to be
+    // ordinary backlog -- checked once per main-loop iteration, same
+    // pattern as resyncRequested/videoTeardownRequested, so the actual
+    // restart runs on the session thread rather than debugTick's own
+    // (main/UI) thread.
+    @Volatile private var audioRestartRequested = false
+    // How long audioPump's pendingCount has been continuously above
+    // AUDIO_PUMP_STUCK_THRESHOLD -- 0 means "not currently elevated".
+    // Tracked here (not a local in debugTick) since debugTick is a plain
+    // Runnable object, not a function, so persistent state across ticks
+    // needs to live on the class either way.
+    @Volatile private var audioPumpStuckSinceMs = 0L
     // "Control mode": a short window of low-latency, unpaced video/audio
     // after any user-initiated action that implies they want immediate
     // feedback -- a tap, a channel swipe, or any hardware/on-screen key
@@ -544,7 +610,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // scheduleHideControls(), so repeated activity (e.g. several channel
     // changes in a row) keeps extending the window rather than letting it
     // expire mid-sequence.
-    private val controlModeExpireRunnable = Runnable { controlModeActive = false }
+    private val controlModeExpireRunnable = Runnable {
+        controlModeActive = false
+        // See MediaPacer.startCushionRamp()'s own comment: control mode
+        // bypassed the pacer entirely while active, so the very next item
+        // it submits now would otherwise face a fresh, full cushionUs wait
+        // with nothing actually queued behind it to justify that -- a
+        // clean freeze right as control mode ends, very visible with a
+        // large cushion. Ramping it back in instead of applying it in full
+        // immediately avoids that without needing any extra decode
+        // throughput (see that method's own comment for why).
+        mediaPacer?.startCushionRamp()
+    }
     @Volatile private var lastVideoWidth = 0
     @Volatile private var lastVideoHeight = 0
     @Volatile private var lastVideoDecoderName = ""
@@ -998,15 +1075,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // there's no need for the per-code delay loop the direct-to-box
             // path below uses.
             Thread { c.sendHttpIrCommand(value) }.start()
-            return
-        }
-        if (SlingboxType.isHttpTestStream(AppSettings.load(this).slingboxType)) {
-            // Nothing to send IR to -- a static test file, not a box.
-            // enterOrExtendControlMode()/flashIrCommand() above already
-            // ran, so hardware keys/on-screen buttons still give the
-            // visual IR-sent feedback and still exercise control mode's
-            // own resync behavior for testing purposes, same as a real
-            // box, just without an actual command going anywhere.
             return
         }
         val codes = value.split(",").mapNotNull { it.trim().toIntOrNull() }
@@ -1702,9 +1770,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // confirmed in practice (resolution change reconnected
                     // but kept playing at the old resolution).
                     val s = AppSettings.load(this)
-                    val shouldRetry = runSession(s)
+                    val shouldRetry = runSession(s, reuseClient = client)
                     if (!running || !shouldRetry) break
-                    releaseSessionResources()
+                    // keepClient=true: don't log out/close the control
+                    // connection here -- the next runSession() call gets a
+                    // chance to reuse it (see its own reuseClient doc) and
+                    // handles tearing it down itself if reuse doesn't pan
+                    // out. client stays non-null across this call on
+                    // purpose, unlike the old behavior.
+                    releaseSessionResources(keepClient = true)
                     status("Reconnecting...")
                     try {
                         Thread.sleep(1000)
@@ -1746,8 +1820,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
      * reconnect attempts (runSession returning true, called from the play
      * thread) and as part of stopPlayback()'s own final teardown (called
      * from the main thread, after playThread has already stopped).
+     *
+     * [keepClient]: skips logout()/closeControl()/nulling [client] --
+     * used only for the between-reconnect-attempts case, so the next
+     * runSession() call can try reusing the still-potentially-logged-in
+     * control session instead of a fresh LOGIN (see its own reuseClient
+     * parameter doc). Always false from stopPlayback()'s own call, which
+     * needs the real, full teardown.
      */
-    private fun releaseSessionResources() {
+    private fun releaseSessionResources(keepClient: Boolean = false) {
         // Back to plain black (not the test card) -- that's reserved for an
         // actual audio-only signal, not "no session active right now".
         // firstVideoFrameRendered resets here too (not just at the next
@@ -1769,20 +1850,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         try { audioTrack?.stop() } catch (_: Exception) {}
         try { audioTrack?.release() } catch (_: Exception) {}
 
-        // logout() does blocking socket I/O; run it on its own thread with a
-        // short synchronous wait rather than risk NetworkOnMainThreadException
-        // when this is called from stopPlayback() on the main thread.
-        val c = client
-        val teardown = Thread {
-            if (c != null) {
-                c.logout()
-                c.closeControl()
+        if (!keepClient) {
+            // logout() does blocking socket I/O; run it on its own thread with a
+            // short synchronous wait rather than risk NetworkOnMainThreadException
+            // when this is called from stopPlayback() on the main thread.
+            val c = client
+            val teardown = Thread {
+                if (c != null) {
+                    c.logout()
+                    c.closeControl()
+                }
             }
-        }
-        teardown.start()
-        try {
-            teardown.join(3000)
-        } catch (_: InterruptedException) {
+            teardown.start()
+            try {
+                teardown.join(3000)
+            } catch (_: InterruptedException) {
+            }
         }
 
         videoCodecThread?.quitSafely()
@@ -1798,7 +1881,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         videoCodecHandler = null
         audioCodecThread = null
         audioCodecHandler = null
-        client = null
+        if (!keepClient) client = null
     }
 
     /**
@@ -1809,8 +1892,33 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
      * format-changed/stream-restart signal that ends the current
      * connection, which otherwise looked like a dead end rather than
      * something to recover from), false if it should stop entirely.
+     *
+     * [reuseClient], when given (a previous session's still-not-logged-out
+     * client -- see startPlayback()'s own reconnect loop and
+     * releaseSessionResources()'s keepClient parameter), is tried first
+     * instead of a fresh login: just closeStream()+openStream() again on
+     * its existing, still-logged-in control session (sid/skey), skipping
+     * LOGIN/SETUP_DYNAMIC_KEY/SELECT_VIDEO_SOURCE/SET_VIDEO_PARAMETERS
+     * entirely. Why this is believed safe to attempt: setVideoParameters()
+     * and openStream() are both already documented (SlingboxClient's own
+     * comments) as needing only sid, not a fresh login -- openStream() in
+     * particular is just "give me a new stream connection tagged with this
+     * session", the same thing a fresh login would do afterward anyway,
+     * just without redoing the login/key/video-source negotiation first.
+     * The specific case this targets: a resolution change (unlike a
+     * bitrate-only one) makes the box actually restart its encoder, which
+     * going by what's observed in practice (a clean "Stream ended" rather
+     * than the in-band Solo "format restart" marker readAndDemuxPacket
+     * already tolerates on its own) looks like the box closing the *stream*
+     * socket specifically, not necessarily invalidating the whole login
+     * session -- same story for audio-only-to-full-video on source
+     * power-on. Not confirmed the box actually keeps the control session
+     * alive across that, which is exactly why this always falls back to a
+     * fresh login automatically (inside this same call) on any failure --
+     * strictly a fast path attempt, never a requirement, and no worse than
+     * the old always-fresh-login behavior if the box doesn't cooperate.
      */
-    private fun runSession(s: AppSettings.Snapshot): Boolean {
+    private fun runSession(s: AppSettings.Snapshot, reuseClient: SlingboxClient? = null): Boolean {
         videoCodecThread = HandlerThread("video-codec-callbacks").also { it.start() }
         videoCodecHandler = Handler(videoCodecThread!!.looper)
         audioCodecThread = HandlerThread("audio-codec-callbacks").also { it.start() }
@@ -1833,11 +1941,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // session's loop starts.
         videoResumeMode = VideoResumeMode.NONE
 
-        val c = SlingboxClient(s.host, s.port, s.password, log = { status(it) })
-        client = c
-
         val isSlingerServer = SlingboxType.isSlingerServer(s.slingboxType)
-        val isHttpTestStream = SlingboxType.isHttpTestStream(s.slingboxType)
+        val c: SlingboxClient
         val isSolo: Boolean
         val start: SlingboxClient.StreamStart
         if (isSlingerServer) {
@@ -1847,25 +1952,42 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // sends. isSolo is always false here: the server re-emits a
             // standard, unencrypted ASF stream regardless of the real box's
             // own native protocol (see openHttpVideoStream's doc).
+            c = SlingboxClient(s.host, s.port, s.password, log = { status(it) })
             isSolo = false
             start = c.openHttpVideoStream()
-        } else if (isHttpTestStream) {
-            // Same deal as the Slinger server branch above (no login, no
-            // control channel, isSolo always false), but against an
-            // arbitrary static URL instead -- see openHttpTestStream's own
-            // doc.
-            isSolo = false
-            start = c.openHttpTestStream(s.httpTestStreamUrl)
         } else {
-            status("Connecting...")
-            val ok = c.startSession(s.videoSource, s.resolution, s.frameRate, s.videoBandwidth, s.videoSmoothness, s.iframeRate, s.audioBitRate)
-            if (!ok) {
-                status("Session setup failed, stat=0x${c.stat.toString(16)}")
-                return false
-            }
             isSolo = SlingboxType.isSolo(s.slingboxType)
-            start = c.openStream(s.resolution, isSolo)
+            var reused: SlingboxClient.StreamStart? = null
+            if (reuseClient != null) {
+                try {
+                    status("Reconnecting stream...")
+                    reuseClient.closeStream()
+                    reused = reuseClient.openStream(s.resolution, isSolo)
+                } catch (e: Exception) {
+                    // See this function's own reuseClient doc -- falling
+                    // back to a fresh login below is the expected,
+                    // unexceptional outcome whenever the box didn't
+                    // actually keep the control session alive, not a bug.
+                    android.util.Log.d("SlingboxPlayer", "Stream-only reconnect failed, falling back to fresh login: $e")
+                    try { reuseClient.closeControl() } catch (_: Exception) {}
+                }
+            }
+            if (reused != null) {
+                c = reuseClient!!
+                start = reused
+            } else {
+                status("Connecting...")
+                val fresh = SlingboxClient(s.host, s.port, s.password, log = { status(it) })
+                val ok = fresh.startSession(s.videoSource, s.resolution, s.frameRate, s.videoBandwidth, s.videoSmoothness, s.iframeRate, s.audioBitRate)
+                if (!ok) {
+                    status("Session setup failed, stat=0x${fresh.stat.toString(16)}")
+                    return false
+                }
+                start = fresh.openStream(s.resolution, isSolo)
+                c = fresh
+            }
         }
+        client = c
         val info = AsfHeader.parse(start.streamHeader)
         // var, not val: a PARAMS_CHANGED Settings-resume (see
         // resumeVideoForSettings) updates these to the newly-selected
@@ -2225,13 +2347,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // form of dropping is still worth revisiting later if it
                 // does.
                 //
-                // rebaseOffset() (not reset()'s own offsetUs=null) keeps
-                // the useful half of what reset() did -- re-anchoring the
-                // clock so a genuine source-side stall doesn't leave later
-                // items measured against a permanently stale anchor --
-                // without also clearing the backlog.
+                // rebaseOffsetOnceDrained() (not reset()'s own immediate
+                // offsetUs=null) keeps the useful half of what reset() did
+                // -- re-anchoring the clock so a genuine source-side stall
+                // doesn't leave later items measured against a permanently
+                // stale anchor -- without also clearing the backlog, AND
+                // without the video-jumps-back-and-forth bug an immediate
+                // rebaseOffset() caused here specifically (see its own
+                // comment for why the timing matters when it's paired with
+                // fastDrainBuffer() like this).
                 pacer.fastDrainBuffer()
-                pacer.rebaseOffset()
+                pacer.rebaseOffsetOnceDrained()
                 // A decode-side bottleneck (see debugTick's own
                 // avOffsetSec-driven trigger) backs up *here* -- in
                 // videoPump's own pending-frame queue, not in the pacer's
@@ -2639,12 +2765,84 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+        /**
+         * Tears down and recreates the audio decoder + AudioTrack from
+         * scratch, dropping whatever's currently accumulated or pending.
+         *
+         * Why this exists: logcat6.txt showed a real AudioFlinger "BUFFER
+         * TIMEOUT" / AudioTrack "disabled due to previous underrun,
+         * restarting" event, immediately followed by audioPump's own
+         * pendingCount jumping up and *staying* there (38-44) for 20+
+         * seconds, never draining. That "restarting" log line is Android's
+         * own automatic, already-built-in AudioTrack recovery -- it
+         * doesn't need any help from this app to happen, and it happened
+         * immediately, not 20 seconds later. So the underrun itself wasn't
+         * the thing that stayed broken; something upstream of it (most
+         * likely the audio MediaCodec itself wedging -- stopping its own
+         * onInputBufferAvailable/onOutputBufferAvailable callbacks
+         * entirely, a known MediaCodec failure mode with no self-recovery)
+         * is the better explanation for a backlog that climbs and then
+         * simply never moves again, as opposed to one that's merely
+         * running behind. No amount of pacing, resyncing, or correction
+         * can fix a decoder that has stopped producing callbacks at all --
+         * the only real fix is what any "the codec might be dead" situation
+         * needs: stop it, release it, and stand up a fresh instance.
+         */
+        fun restartAudioCodec() {
+            status("Restarting audio decoder (appeared stuck)")
+            val oldCodec = audioCodec
+            val handler = audioCodecHandler
+            audioPump = null
+            if (oldCodec != null && handler != null) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                handler.post {
+                    try { oldCodec.stop() } catch (_: Exception) {}
+                    try { oldCodec.release() } catch (_: Exception) {}
+                    latch.countDown()
+                }
+                try {
+                    latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                }
+            }
+            audioCodec = null
+            try { audioTrack?.stop() } catch (_: Exception) {}
+            try { audioTrack?.release() } catch (_: Exception) {}
+            audioTrack = null
+            // Wholesale clear(), not the careful dropOldest/dropNewest
+            // pairing used elsewhere -- everything associated with the old
+            // codec instance (and whatever was mid-accumulation for it) is
+            // being discarded outright here, not selectively.
+            audioPtsMatcher.clear()
+            audioAccum.reset()
+            audioFrameTimeMs = -1L
+            // Mandatory per AudioPositionTracker's own doc: only ever reset
+            // when a brand new AudioTrack instance is about to exist, which
+            // is exactly what's happening here.
+            audioPositionTracker.reset()
+            setupAudioCodec(aRate, aChannels)
+            audioCodec!!.start()
+            // The clock anchor was being measured against a decoder that
+            // (by this theory) had already stopped actually playing
+            // anything for a while -- rebase it rather than resume against
+            // a now-stale relationship.
+            mediaPacer?.rebaseOffset()
+        }
+
         var shouldRetry = false
         try {
             while (running) {
                 if (resyncRequested) {
                     resyncRequested = false
                     doResync()
+                }
+                if (audioRestartRequested) {
+                    audioRestartRequested = false
+                    try {
+                        restartAudioCodec()
+                    } catch (e: Exception) {
+                        android.util.Log.e("SlingboxPlayer", "restartAudioCodec failed", e)
+                    }
                 }
                 if (videoTeardownRequested) {
                     videoTeardownRequested = false
@@ -3480,6 +3678,12 @@ private class MediaPacer(
         // wait the whole time. Short enough to make that invisible in
         // practice, long enough not to turn this into a busy-loop.
         private const val DISPATCH_SLICE_MS = 50L
+        // How long startCushionRamp()'s deliberate-delay reduction takes to
+        // decay back to zero (full cushion restored) -- see that method's
+        // own comment for why this exists and why it's safe (no extra
+        // decode throughput demanded, unlike advancing a schedule against a
+        // real backlog).
+        private const val CUSHION_RAMP_DURATION_US = 3_000_000L
     }
 
     // seq is a tiebreaker for items with equal ptsUs (see queue's own
@@ -3573,15 +3777,18 @@ private class MediaPacer(
     // with no decode-throughput concerns at all, i.e. not the decode-
     // backlog failure mode this comment used to assume was the only
     // risk). That's why the positive (audio-delay) side of this value is
-    // capped much lower than video's -- currently 300ms (coerceIn
-    // (-1_500_000L, 300_000L); was disabled entirely -- coerceIn(...,
-    // 0L) -- for a spell while a separate, now-resolved choppy/resync issue
-    // was chased, and 150ms before that, re-enabled now as a deliberate
-    // experiment to see whether 300ms's extra margin over the device's own
-    // measured buffer size (~160ms, from the AUDIO_OUTPUT_FLAG_FAST-denied
-    // frameCount=5152 @ 32kHz logcat line) still underruns in practice.
-    // This class never writes its own field (see below), so that cap --
-    // lives in PlayerActivity's debugTick instead, at every
+    // capped much lower than video's -- currently 600ms (coerceIn
+    // (-1_500_000L, 600_000L)). History: disabled entirely (coerceIn(...,
+    // 0L)) for a spell while a separate, now-resolved choppy/resync issue
+    // was chased; 150ms, then 300ms as a deliberate experiment against the
+    // device's own measured buffer size (~160ms, from the
+    // AUDIO_OUTPUT_FLAG_FAST-denied frameCount=5152 @ 32kHz logcat line);
+    // raised again to 600ms after confirming (logcat5.txt) the corrector
+    // genuinely pins at whatever this cap is for 20+ seconds at some
+    // bitrates, not blocked by anything else -- still an experiment, not a
+    // value confirmed safe against underruns at this size. This class
+    // never writes its own field (see below), so that cap -- lives in
+    // PlayerActivity's debugTick instead, at every
     // assignment. Owned and nudged from outside
     // this class (PlayerActivity's
     // debugTick, which already has the real measured A/V offset -- see its
@@ -3598,6 +3805,10 @@ private class MediaPacer(
     // on a keypress/tap resync that has no key frame to jump to instead.
     // Nothing is dropped, it's just not paced.
     @Volatile private var fastDrain = false
+    // Set by rebaseOffsetOnceDrained() -- see its own comment. Checked
+    // (and acted on) in the dispatch loop at the exact same spot fastDrain
+    // itself gets cleared, i.e. only once the queue is actually empty.
+    @Volatile private var rebaseOnDrainRequested = false
     // Set continuously from PlayerActivity's debugTick based on the
     // measured avOffsetSec (positive = video behind -- see
     // audioScheduleCorrectionUs's own comment for the sign convention),
@@ -3620,6 +3831,12 @@ private class MediaPacer(
     // not an unbounded demand, since it can never dispatch faster than
     // real content actually arrives either way.
     @Volatile var videoCatchUpActive = false
+    // Set by startCushionRamp(), nulled again once the ramp completes --
+    // see that method's own comment. Read in submit() to compute how much
+    // of the deliberate cushion delay to withhold from *both* streams
+    // equally right now, decaying back to 0 (full cushion) over
+    // CUSHION_RAMP_DURATION_US.
+    @Volatile private var cushionRampStartUs: Long? = null
 
     private fun nowUs(): Long = System.nanoTime() / 1000
 
@@ -3730,10 +3947,20 @@ private class MediaPacer(
                     )
                 }
                 // Once drained to empty, normal paced dispatch resumes --
-                // offsetUs is not force-reprimed here, so this doesn't
+                // offsetUs is not force-reprimed here (that would
                 // reintroduce the cushion's latency right after a resync
-                // whose whole point was to reduce it.
-                if (fastDrain && queue.isEmpty()) fastDrain = false
+                // whose whole point was to reduce it), *unless*
+                // rebaseOffsetOnceDrained() asked for exactly that -- see
+                // its own comment for why it has to wait for this exact
+                // moment (genuinely empty) rather than running immediately
+                // like rebaseOffset() does.
+                if (queue.isEmpty()) {
+                    if (fastDrain) fastDrain = false
+                    if (rebaseOnDrainRequested) {
+                        offsetUs = null
+                        rebaseOnDrainRequested = false
+                    }
+                }
             }
         } catch (_: InterruptedException) {
         } catch (e: Exception) {
@@ -3790,7 +4017,21 @@ private class MediaPacer(
         // video instead, for that direction, has no such ceiling.
         val videoDelayUs = if (audioScheduleCorrectionUs < 0) -audioScheduleCorrectionUs else 0L
         val audioDelayUs = if (audioScheduleCorrectionUs > 0) audioScheduleCorrectionUs else 0L
-        val pts = rawPts + (if (isVideo) videoDelayUs else audioDelayUs)
+        // See startCushionRamp()'s own comment. Computed fresh per submit()
+        // call (not cached), so it keeps shrinking smoothly as real time
+        // passes across many calls from both streams; self-clearing once
+        // the ramp duration has elapsed so this becomes a no-op again
+        // without PlayerActivity needing to track or cancel it.
+        val rampDeficitUs = cushionRampStartUs?.let { start ->
+            val elapsed = nowUs() - start
+            if (elapsed >= CUSHION_RAMP_DURATION_US) {
+                cushionRampStartUs = null
+                0L
+            } else {
+                cushionUs - (cushionUs * elapsed / CUSHION_RAMP_DURATION_US)
+            }
+        } ?: 0L
+        val pts = rawPts - rampDeficitUs + (if (isVideo) videoDelayUs else audioDelayUs)
         // See MAX_SCHEDULE_AHEAD_US's own comment: a source that can
         // deliver data faster than real time (e.g. a static file served
         // over plain HTTP, unlike a live box, which can never outrun its
@@ -3926,6 +4167,74 @@ private class MediaPacer(
      */
     fun rebaseOffset() {
         offsetUs = null
+    }
+
+    /**
+     * Like rebaseOffset(), but deferred until the queue has actually
+     * drained to empty (see the dispatch loop's own check) -- the one
+     * caller is doResync()'s "draining" branch, paired with
+     * fastDrainBuffer(), and needs this specific timing instead of
+     * rebaseOffset()'s immediate version.
+     *
+     * Why: fastDrainBuffer() only sets a flag -- the actual draining
+     * happens asynchronously, over however long it takes, on this class's
+     * own dispatch thread. Calling rebaseOffset() immediately (on the
+     * caller's thread, not the dispatch thread) nulled offsetUs well
+     * before that drain finished, so the very next item submitted (by the
+     * demux thread, concurrently) re-anchored against the brand new
+     * offset while a whole backlog of older items -- still anchored
+     * against the *old* one -- was still sitting in the queue ahead of
+     * it. If the new anchor shifted things earlier, that freshly-submitted
+     * item could end up with a smaller pts than some of those older,
+     * not-yet-dispatched ones -- and the dispatch thread's own priority
+     * queue would then correctly, but unhelpfully, dispatch the newer one
+     * first and the older ones right after: video visibly jumping forward
+     * and then back to an earlier moment. Confirmed in practice as
+     * matching exactly what was reported -- "video jumping momentarily
+     * back and forth... only sometimes", specifically on tap/IR, which is
+     * exactly what triggers this branch. Waiting for the queue to
+     * genuinely empty out first (the same moment fastDrain's own flag
+     * clears) means there's nothing old left for a newly-anchored item to
+     * jump ahead of.
+     */
+    fun rebaseOffsetOnceDrained() {
+        rebaseOnDrainRequested = true
+    }
+
+    /**
+     * Starts a decaying reduction of the deliberate cushion delay for both
+     * streams, shrinking from the full cushion (effectively ~0 added delay)
+     * back to 0 (full cushion restored) over CUSHION_RAMP_DURATION_US --
+     * see submit()'s own use of cushionRampStartUs for the exact math.
+     *
+     * Why this exists: PlayerActivity's control mode bypasses this class
+     * entirely (frames go straight to the decoders, see its own field
+     * comment), so the moment it ends, offsetUs is still whatever it was
+     * before control mode started -- unaffected, since nothing was ever
+     * submitted here to touch it. The box kept broadcasting in real time
+     * the whole time control mode was active, so the very next item
+     * submitted here computes to a rawPts of roughly "now + cushionUs",
+     * exactly like any ordinary item always does -- meaning the dispatch
+     * thread then has to wait out a full cushionUs before it can dispatch
+     * that first item, even though there's no actual backlog behind it to
+     * justify that wait (control mode never queued anything here to begin
+     * with). The result, confirmed in practice as very visible with a
+     * large cushion: a clean freeze lasting roughly one cushionUs, right
+     * when control mode ends, before playback resumes normally.
+     *
+     * Safe in the same sense fastDrainBuffer()/videoCatchUpActive are safe,
+     * just via a different route: this never asks for more than 1x
+     * real-time decode throughput, because there's no backlog being
+     * caught up on at all -- content keeps arriving at its own natural
+     * real-time pace throughout and after control mode (nothing was ever
+     * withheld), and this only ever changes how much of the deliberate
+     * delay margin gets applied to that normally-paced content, not how
+     * fast it needs to be decoded. Applied identically to both streams
+     * (unlike audioScheduleCorrectionUs), so it can't skew them apart from
+     * each other, same principle as cushionUs itself (see class doc).
+     */
+    fun startCushionRamp() {
+        cushionRampStartUs = nowUs()
     }
 
     /**

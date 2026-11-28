@@ -30,7 +30,6 @@ class SlingboxListActivity : Activity() {
         val port: EditText,
         val password: EditText,
         val videoSource: EditText,
-        val httpTestStreamUrl: EditText,
         val type: Spinner,
         val resolution: Spinner,
         val frameRate: EditText,
@@ -64,8 +63,7 @@ class SlingboxListActivity : Activity() {
                     videoBandwidth = 500,
                     videoSmoothness = 1,
                     iframeRate = 15,
-                    audioBitRate = 64,
-                    httpTestStreamUrl = ""
+                    audioBitRate = 64
                 )
             )
         }
@@ -131,13 +129,6 @@ class SlingboxListActivity : Activity() {
         type.setSelection(SlingboxType.indexOf(box.slingboxType))
         card.addView(type)
 
-        labeled("HTTP test stream URL (only used for that type)", card)
-        val httpTestStreamUrl = editText(
-            "http://host:port/path/to/stream.asf",
-            InputType.TYPE_TEXT_VARIATION_URI, card
-        )
-        httpTestStreamUrl.setText(box.httpTestStreamUrl)
-
         labeled("Resolution", card)
         val resolution = Spinner(this)
         resolution.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -174,7 +165,7 @@ class SlingboxListActivity : Activity() {
         card.addView(removeButton)
 
         val rv = RowViews(
-            box.id, card, name, host, port, password, videoSource, httpTestStreamUrl, type,
+            box.id, card, name, host, port, password, videoSource, type,
             resolution, frameRate, videoBandwidth, videoSmoothness, iframeRate, audioBitRate
         )
         removeButton.setOnClickListener {
@@ -201,8 +192,7 @@ class SlingboxListActivity : Activity() {
                 videoBandwidth = r.videoBandwidth.text.toString().trim().toIntOrNull() ?: 500,
                 videoSmoothness = r.videoSmoothness.text.toString().trim().toIntOrNull() ?: 1,
                 iframeRate = r.iframeRate.text.toString().trim().toIntOrNull() ?: 15,
-                audioBitRate = r.audioBitRate.text.toString().trim().toIntOrNull() ?: 64,
-                httpTestStreamUrl = r.httpTestStreamUrl.text.toString().trim()
+                audioBitRate = r.audioBitRate.text.toString().trim().toIntOrNull() ?: 64
             )
         }
         AppSettings.saveBoxes(this, boxes)

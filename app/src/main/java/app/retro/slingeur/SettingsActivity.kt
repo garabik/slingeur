@@ -138,7 +138,6 @@ class SettingsActivity : Activity() {
             videoSmoothness = selectedBox?.videoSmoothness ?: 1,
             iframeRate = selectedBox?.iframeRate ?: 15,
             audioBitRate = selectedBox?.audioBitRate ?: 64,
-            httpTestStreamUrl = selectedBox?.httpTestStreamUrl ?: "",
             slingboxType = selectedBox?.slingboxType ?: "solo_pro_prohd",
             aspectRatio = when (aspectRatioGroup.checkedRadioButtonId) {
                 R.id.aspect169 -> "16:9"
