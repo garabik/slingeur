@@ -694,23 +694,28 @@ class SlingboxClient(
      * payload-parsing-info entry found in the packet (not just the ones that
      * needed decryption), so a caller can demux by ASF Stream Number instead of
      * just getting back one flat blob. Returns false at genuine end of stream
-     * (closed socket, short read, exception) *and* on a Solo "format restart"
-     * signal (see processSoloMsg) -- the box emits that on its own whenever
-     * it has to actually restart its encoder mid-session (e.g. a resolution
-     * change, confirmed in practice; bitrate/framerate/etc. apply without
-     * one). This used to be tolerated in place (true, keep reading on the
-     * same connection) on the theory that it's a harmless, self-contained
-     * in-band event -- confirmed in practice instead (a stuck black screen,
-     * key frame never arriving) that it isn't: the marker almost certainly
-     * isn't padded to a full pksize-byte packet like ordinary data is, so
-     * every read after it stays misaligned with real packet boundaries,
-     * permanently, not just for one packet. [onFormatRestart] fires first so
-     * the caller can reset its own decoder state, then false routes through
-     * the same "please reconnect" path a genuine disconnect already does --
-     * see PlayerActivity's own reuseClient path for why that's cheap, and
-     * openStream()'s own GUID search for why it actually fixes the
-     * misalignment this needs. The box can also go quiet on video alone
-     * without any restart signal at all
+     * (closed socket, short read, exception), and also when a Solo "format
+     * restart" signal (see processSoloMsg) can't be recovered from on this
+     * same connection -- the box emits that signal on its own whenever it has
+     * to actually restart its encoder mid-session (e.g. a resolution change,
+     * confirmed in practice; bitrate/framerate/etc. apply without one). This
+     * used to be tolerated in place unconditionally (true, keep reading, no
+     * further action) -- confirmed in practice instead (a stuck black screen,
+     * key frame never arriving) that the marker isn't a harmless, self-
+     * contained event: it almost certainly isn't padded to a full pksize-byte
+     * packet like ordinary data is, so a plain pksize-aligned read left every
+     * read after it permanently misaligned with real packet boundaries. Now
+     * [onFormatRestart] fires first so the caller can reset its own decoder
+     * state, then [resyncToNextAsfBoundary] tries to search forward on this
+     * same socket for the box's own next ASF header (it most likely just
+     * resent one in-band, same as it did at session start) and realign
+     * without any reconnect at all; only if that search comes up empty does
+     * this fall back to returning false, which routes through the same
+     * "please reconnect" path a genuine disconnect already does -- see
+     * PlayerActivity's own reuseClient path for why that's cheap, and
+     * openStream()'s own GUID search for why it fixes the misalignment this
+     * needs, same as the inline search just attempted. The box can also go
+     * quiet on video alone without any restart signal at all
      * (e.g. the source device powered off via IR) while audio keeps flowing
      * normally -- that's not handled here, since it's not actually a stream
      * problem; see PlayerActivity's own "No video" test-card logic.
@@ -742,28 +747,32 @@ class SlingboxClient(
             if (raw.size < 16) return false
             if (solo) {
                 if (processSoloMsg(raw, onEntry) is SoloResult.Restart) {
+                    // Any straddling-16-byte-block TEA carry from before this
+                    // event belongs to data now being discarded, not to
+                    // whatever real packet comes next (inline-resynced or
+                    // picked up fresh after a reconnect) -- drop it so a
+                    // later entry's decrypt can't be fed stale bytes.
+                    tbd = 0
+                    dco = ByteArray(0)
+                    bco = 0
+                    bts = 0
+                    pendingTailStreamNumber = -1
                     onFormatRestart()
-                    // false, not true -- this used to be tolerated in
-                    // place (true, keep reading on this same connection),
-                    // on the assumption the marker was a one-packet,
-                    // self-contained event. Confirmed in practice (a
-                    // stuck black screen, key frame never arriving) that
-                    // it isn't safe to assume that: this in-band message
-                    // most likely isn't padded out to a full pksize-byte
-                    // packet the way ordinary data packets are, so every
-                    // read after it stays misaligned with real packet
-                    // boundaries -- not just the next one, permanently --
-                    // until something finds a genuine boundary again.
-                    // Returning false here routes through the exact same
-                    // "stream ended, please reconnect" path a genuine
-                    // socket close already does, which (via
-                    // PlayerActivity's own reuseClient path) tries just
-                    // closeStream()+openStream() again first, cheaply --
-                    // and openStream() re-finds a real boundary by
-                    // searching for the ASF Data Object GUID, the same way
-                    // it does on first connect, which is exactly the
-                    // resync this situation actually needs.
-                    false
+                    if (resyncToNextAsfBoundary(sIn, raw)) {
+                        // Realigned on this same connection -- see
+                        // resyncToNextAsfBoundary's own comment. No entries
+                        // from this call (the restart packet carried none
+                        // worth keeping), but the stream is healthy again,
+                        // so the caller should just keep reading normally.
+                        true
+                    } else {
+                        // No boundary turned up nearby -- fall back to the
+                        // same "stream ended, please reconnect" path a
+                        // genuine socket close already takes, which (via
+                        // PlayerActivity's own reuseClient path) tries just
+                        // closeStream()+openStream() again first, cheaply.
+                        false
+                    }
                 } else {
                     true
                 }
@@ -774,6 +783,77 @@ class SlingboxClient(
         } catch (e: Exception) {
             if (!stopRequested) log("Error reading/processing stream packet: $e")
             false
+        }
+    }
+
+    /**
+     * Max extra bytes to read straight from the socket, beyond the ordinary
+     * pksize-byte packet that just revealed a Solo "format restart" (see
+     * processSoloMsg's SoloResult.Restart), while searching inline for the
+     * box's own ASF Data Object GUID -- the exact same boundary openStream()
+     * finds on first connect. A real ASF header has come in at a few hundred
+     * bytes in every capture seen so far (openHttpVideoStream's own comment
+     * notes 582 in one); this is a deliberately generous multiple of that,
+     * not a measured limit.
+     */
+    private val INLINE_RESYNC_SEARCH_LIMIT = 65536
+
+    /**
+     * Tries to recover real packet alignment on the *same* socket after a
+     * Solo "format restart" event, instead of closing and reopening the
+     * stream. The theory this tests: the box keeps the connection open and
+     * the restart marker is genuinely in-band -- immediately followed by a
+     * fresh ASF header, which (like any ASF header) ends in the same ASF
+     * Data Object GUID openStream() already searches for on first connect.
+     * If that GUID turns up nearby, this skips straight past the box's own
+     * new header and leaves the stream realigned for ordinary pksize reads
+     * to resume -- no socket churn, no control-channel round trip.
+     *
+     * [raw] is the pksize-byte buffer that just triggered the restart
+     * (already consumed from the socket). Returns true if a boundary was
+     * found -- any bytes past the header that were already read get stashed
+     * via [pendingPeek] (same mechanism [peek] uses) so the next ordinary
+     * [readFullyStream] call picks them up first, rather than being lost.
+     * Returns false if no boundary turned up within
+     * [INLINE_RESYNC_SEARCH_LIMIT] extra bytes, in which case the caller
+     * falls back to closing and reopening the stream, same as before this
+     * existed.
+     */
+    private fun resyncToNextAsfBoundary(sIn: InputStream, raw: ByteArray): Boolean {
+        var buf = raw
+        var searchedExtra = 0
+        while (true) {
+            val idx = indexOf(buf, ASF_DATA_OBJECT_GUID)
+            if (idx >= 0) {
+                val headerLen = idx + ASF_DATA_OBJECT_FIXED_SIZE
+                if (headerLen > buf.size) {
+                    // Found right at the tail -- read the few remaining
+                    // bytes of the Data Object's own fixed fields so the
+                    // socket position itself ends up exactly at headerLen,
+                    // same as openStream()'s own "consume" step.
+                    if (readFullyStream(sIn, headerLen - buf.size) == null) return false
+                } else {
+                    val leftover = buf.copyOfRange(headerLen, buf.size)
+                    if (leftover.isNotEmpty()) {
+                        pendingPeek = leftover
+                        pendingPeekOffset = 0
+                    }
+                }
+                log("Found ASF boundary inline after format restart; resuming on the same connection.")
+                return true
+            }
+            if (searchedExtra >= INLINE_RESYNC_SEARCH_LIMIT) return false
+            val chunkSize = minOf(4096, INLINE_RESYNC_SEARCH_LIMIT - searchedExtra)
+            val more = readFullyStream(sIn, chunkSize) ?: return false
+            searchedExtra += more.size
+            // Keep the scanned window bounded -- only the last
+            // (GUID.size - 1) bytes already scanned can still be the start
+            // of a match straddling this chunk boundary.
+            buf = if (buf.size > ASF_DATA_OBJECT_GUID.size) {
+                buf.copyOfRange(buf.size - (ASF_DATA_OBJECT_GUID.size - 1), buf.size) + more
+            } else {
+                buf + more
+            }
         }
     }
 

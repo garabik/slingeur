@@ -1931,13 +1931,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
      * going by what's observed in practice looks like the box closing the
      * *stream* socket specifically, not necessarily invalidating the whole
      * login session -- same story for audio-only-to-full-video on source
-     * power-on, and now also for readAndDemuxPacket's own Solo "format
-     * restart" handling (see its own comment): that used to be tolerated
-     * without ending the stream at all, but turned out to need exactly
-     * this same "reopen the stream" treatment too, for an unrelated reason
-     * (byte-stream misalignment, not a closed socket) -- so this path is
-     * now reached uniformly by all three cases, not just the first two.
-     * Not confirmed the box actually keeps the control session
+     * power-on. readAndDemuxPacket's own Solo "format restart" handling
+     * (see its own comment) now reaches this same path too, but only as a
+     * fallback: it first tries to realign on the existing stream connection
+     * in place (resyncToNextAsfBoundary), and only ends up here at all if
+     * that inline search fails to find a boundary nearby. Not confirmed the
+     * box actually keeps the control session
      * alive across that, which is exactly why this always falls back to a
      * fresh login automatically (inside this same call) on any failure --
      * strictly a fast path attempt, never a requirement, and no worse than
@@ -2861,26 +2860,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
          * (SlingboxClient.processSoloMsg's SoloResult.Restart, wired
          * through readAndDemuxPacket's onFormatRestart below).
          *
-         * Note this is no longer the whole story: readAndDemuxPacket now
-         * also returns false right after calling this (see its own
-         * comment), which ends this runSession() call and lets the caller
-         * reopen the stream connection -- that part is what actually fixes
-         * the byte-stream misalignment this event turned out to risk
-         * (confirmed in practice: without it, key frame never arrived,
-         * stuck black screen). This function is still worth keeping as
-         * the *immediate*, local half of the response -- freeing the old
-         * decoder right away rather than leaving it configured against
-         * SPS/PPS that may no longer be valid, even for however briefly
-         * this runSession() call has left to run before the stream
-         * actually reopens.
+         * This alone doesn't fix byte-stream alignment -- readAndDemuxPacket
+         * itself handles that (resyncToNextAsfBoundary first, a stream
+         * reopen only as fallback; see its own comment). What this function
+         * covers is just the local, immediate half: freeing the old decoder
+         * right away rather than leaving it configured against SPS/PPS that
+         * may no longer be valid, whether the stream ends up realigning in
+         * place on this same connection or (the fallback case) this
+         * runSession() call ends and the caller reopens the stream.
          *
          * Deliberately lighter than pauseVideoForSettings(): the codec's
-         * callback thread itself stays alive (no reason to tear it down
-         * for what should be a brief, automatic, in-stream event, unlike
-         * an arbitrary Settings pause) -- the fresh runSession() call that
-         * follows the reconnect creates its own new thread/handler anyway,
-         * same as any other session start. Audio is deliberately
-         * untouched -- this is specifically a video-format event.
+         * callback thread itself stays alive (no reason to tear it down for
+         * what should be a brief, automatic, in-stream event, unlike an
+         * arbitrary Settings pause) -- normal cold-start (same connection,
+         * next key frame) or a fresh runSession() call (fallback reconnect)
+         * both create what they need on their own, same as any other
+         * session start. Audio is deliberately untouched -- this is
+         * specifically a video-format event.
          */
         fun restartVideoForFormatChange() {
             status("Video format restarted, waiting for a fresh key frame...")
