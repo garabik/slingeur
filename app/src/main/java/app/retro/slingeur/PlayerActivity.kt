@@ -345,7 +345,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // watched one direction; it was just never generalized when
             // first added for the video-lagging case specifically.
             //
-            // Gated on pumpsSettled, not just the 3s cooldown -- confirmed
+            // Gated on pumpsQuiet, not just the 3s cooldown -- confirmed
             // in practice via logcat3.txt as a real, self-sustaining
             // failure with a large cushion (bufferFrames=200): a resync's
             // own fastDrainBuffer() (see doResync()'s own comment) dumps
@@ -365,7 +365,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             //-discussed downsides but never had this specific failure
             // mode). Letting a pending flood actually drain before piling
             // another resync on top doesn't disable this trigger -- it
-            // still fires again once pumpsSettled if the offset is still
+            // still fires again once pumpsQuiet if the offset is still
             // bad by then, which means a genuinely persisting problem
             // still gets caught, just without stacking recoveries.
             //
@@ -388,20 +388,41 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // growing) is itself the tell that this wasn't a real stall --
             // just a large, steady bias the slow corrector should have been
             // allowed to work on.
-            val pumpsSettled = (videoPump?.pendingCount ?: 0) <= 1 && (audioPump?.pendingCount ?: 0) <= 1
-            if (!avOffsetSec.isNaN() && kotlin.math.abs(avOffsetSec) > 1.5 && now - lastResyncAtMs > 3000 && pumpsSettled) {
+            val vPendingNow = videoPump?.pendingCount ?: 0
+            val aPendingNow = audioPump?.pendingCount ?: 0
+            // Strict -- near-zero, not just "not elevated" -- since this
+            // gates an actual resync, a disruptive action not worth risking
+            // on a pump that's merely working through ordinary, healthy
+            // async depth.
+            val pumpsQuiet = vPendingNow <= 1 && aPendingNow <= 1
+            // Looser, for the slow corrector below -- confirmed in practice
+            // (logcat7.txt) as a real gap pumpsQuiet's own strict threshold
+            // left open: aPending cycling in the 10-16 range (never once
+            // both streams <=1 at the same instant, but also never
+            // reaching AUDIO_PUMP_STUCK_THRESHOLD's 20 either) for 20+
+            // seconds straight, during which avOffsetSec sat around -0.4s
+            // with corr completely frozen the entire time -- not pinned at
+            // a cap, not a wedged decoder either (the watchdog below never
+            // saw a reason to fire), just permanently blocked from making
+            // any progress at all because pumpsQuiet never once came true.
+            // A nudge capped at 25ms/tick is gentle enough that reacting to
+            // a somewhat-noisy reading here is a reasonable trade against
+            // never reacting at all -- deliberately still well under
+            // AUDIO_PUMP_STUCK_THRESHOLD, so this and the watchdog below
+            // don't contend over the same range.
+            val pumpsCalmEnough = vPendingNow <= 16 && aPendingNow <= 16
+            if (!avOffsetSec.isNaN() && kotlin.math.abs(avOffsetSec) > 1.5 && now - lastResyncAtMs > 3000 && pumpsQuiet) {
                 resyncRequested = true
             }
             // Watchdog for a wedged audio decoder -- see
             // restartAudioCodec()'s own comment for why this is a
-            // different failure mode from pumpsSettled's own "just
-            // backlogged" case above, and needs an actual restart rather
-            // than more resyncing/pacing. AUDIO_PUMP_STUCK_TIMEOUT_MS of
-            // continuous elevation, not just one high reading, so an
+            // different failure mode from pumpsQuiet/pumpsCalmEnough's own
+            // "just backlogged" cases above, and needs an actual restart
+            // rather than more resyncing/pacing. AUDIO_PUMP_STUCK_TIMEOUT_MS
+            // of continuous elevation, not just one high reading, so an
             // ordinary brief backlog spike (which drains back down well
             // within that window in every healthy case seen so far) can't
             // trip this.
-            val aPendingNow = audioPump?.pendingCount ?: 0
             if (aPendingNow > AUDIO_PUMP_STUCK_THRESHOLD) {
                 if (audioPumpStuckSinceMs == 0L) {
                     audioPumpStuckSinceMs = now
@@ -458,17 +479,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // videoCatchUpActive) that differentiating it would amplify
             // exactly the wrong thing rather than damp anything.
             //
-            // Gated on vPending/aPending being small (pumpsSettled, computed
-            // above alongside the hard trigger's own use of it), not just
-            // the cooldown -- confirmed in practice via logcat9.txt: a
-            // resync's aftermath (CodecInputPump backlog draining back
-            // down) can visibly disturb avOffsetSec for several seconds,
-            // well past the 1s time-based cooldown, and feeding the
-            // corrector a reading taken mid-disturbance is what turned a
-            // clean convergence into a fresh excursion in the same test.
-            // This is a more honest "has it actually settled" signal than
-            // a bigger fixed timer would be.
-            if (!avOffsetSec.isNaN() && now - lastResyncAtMs > 1000 && pumpsSettled) {
+            // Gated on pumpsCalmEnough (see its own comment for why this
+            // uses the looser threshold, not pumpsQuiet), not just the
+            // cooldown -- confirmed in practice via logcat9.txt: a resync's
+            // aftermath (CodecInputPump backlog draining back down) can
+            // visibly disturb avOffsetSec for several seconds, well past
+            // the 1s time-based cooldown, and feeding the corrector a
+            // reading taken mid-disturbance is what turned a clean
+            // convergence into a fresh excursion in that test. This is a
+            // more honest "has it actually settled" signal than a bigger
+            // fixed timer would be.
+            if (!avOffsetSec.isNaN() && now - lastResyncAtMs > 1000 && pumpsCalmEnough) {
                 mediaPacer?.let { pacer ->
                     // avOffsetSec is already the closed-loop residual --
                     // i.e. measured *after* whatever correction is
@@ -493,8 +514,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // buffer-starvation ceiling of its own and video's
                     // doesn't. Raised from +300ms: confirmed in practice
                     // (logcat5.txt) as still pinned at +300ms for 20+
-                    // seconds straight with pumpsSettled true nearly the
-                    // whole time (so not gate-blocked, genuinely capped) --
+                    // seconds straight with pumpsQuiet/pumpsCalmEnough true
+                    // nearly the whole time (so not gate-blocked, genuinely capped) --
                     // the real bias at some bitrates needs more than 300ms
                     // to close. +600ms is a deliberate further experiment,
                     // not a known-safe value -- watch logcat for
@@ -1907,12 +1928,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
      * just without redoing the login/key/video-source negotiation first.
      * The specific case this targets: a resolution change (unlike a
      * bitrate-only one) makes the box actually restart its encoder, which
-     * going by what's observed in practice (a clean "Stream ended" rather
-     * than the in-band Solo "format restart" marker readAndDemuxPacket
-     * already tolerates on its own) looks like the box closing the *stream*
-     * socket specifically, not necessarily invalidating the whole login
-     * session -- same story for audio-only-to-full-video on source
-     * power-on. Not confirmed the box actually keeps the control session
+     * going by what's observed in practice looks like the box closing the
+     * *stream* socket specifically, not necessarily invalidating the whole
+     * login session -- same story for audio-only-to-full-video on source
+     * power-on, and now also for readAndDemuxPacket's own Solo "format
+     * restart" handling (see its own comment): that used to be tolerated
+     * without ending the stream at all, but turned out to need exactly
+     * this same "reopen the stream" treatment too, for an unrelated reason
+     * (byte-stream misalignment, not a closed socket) -- so this path is
+     * now reached uniformly by all three cases, not just the first two.
+     * Not confirmed the box actually keeps the control session
      * alive across that, which is exactly why this always falls back to a
      * fresh login automatically (inside this same call) on any failure --
      * strictly a fast path attempt, never a requirement, and no worse than
@@ -2829,6 +2854,68 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             mediaPacer?.rebaseOffset()
         }
 
+        /**
+         * Tears down just the video decoder (not its callback thread) and
+         * resets state to wait for a fresh key frame -- called when the
+         * Solo wire protocol's own in-band "format restart" marker is seen
+         * (SlingboxClient.processSoloMsg's SoloResult.Restart, wired
+         * through readAndDemuxPacket's onFormatRestart below).
+         *
+         * Note this is no longer the whole story: readAndDemuxPacket now
+         * also returns false right after calling this (see its own
+         * comment), which ends this runSession() call and lets the caller
+         * reopen the stream connection -- that part is what actually fixes
+         * the byte-stream misalignment this event turned out to risk
+         * (confirmed in practice: without it, key frame never arrived,
+         * stuck black screen). This function is still worth keeping as
+         * the *immediate*, local half of the response -- freeing the old
+         * decoder right away rather than leaving it configured against
+         * SPS/PPS that may no longer be valid, even for however briefly
+         * this runSession() call has left to run before the stream
+         * actually reopens.
+         *
+         * Deliberately lighter than pauseVideoForSettings(): the codec's
+         * callback thread itself stays alive (no reason to tear it down
+         * for what should be a brief, automatic, in-stream event, unlike
+         * an arbitrary Settings pause) -- the fresh runSession() call that
+         * follows the reconnect creates its own new thread/handler anyway,
+         * same as any other session start. Audio is deliberately
+         * untouched -- this is specifically a video-format event.
+         */
+        fun restartVideoForFormatChange() {
+            status("Video format restarted, waiting for a fresh key frame...")
+            val codec = videoCodec
+            val handler = videoCodecHandler
+            videoPump?.clear()
+            videoPump = null
+            if (codec != null && handler != null) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                handler.post {
+                    try { codec.stop() } catch (_: Exception) {}
+                    try { codec.release() } catch (_: Exception) {}
+                    latch.countDown()
+                }
+                try {
+                    latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                }
+            }
+            videoCodec = null
+            videoCodecReady = false
+            videoStarted = false
+            videoAccum.reset()
+            // Same reasoning as pauseVideoForSettings()'s own identical
+            // call -- the codec is gone, so there's no in-flight output
+            // left to desync against.
+            videoPtsMatcher.clear()
+            // True, not false: unlike doResync()'s "draining" branch (which
+            // has nothing better to go on), this event specifically means
+            // SPS/PPS may no longer be valid, so a genuine key frame -- not
+            // just any frame -- is required before resuming.
+            requireKeyFrameToStart = true
+            lastRenderedVideoPtsMs = -1L
+        }
+
         var shouldRetry = false
         try {
             while (running) {
@@ -2866,7 +2953,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     videoResumeMode = VideoResumeMode.NONE
                     resumeVideoForSettings(resumeMode)
                 }
-                val more = c.readAndDemuxPacket(start.packetSize, isSolo) { e ->
+                val more = c.readAndDemuxPacket(
+                    start.packetSize, isSolo,
+                    onFormatRestart = {
+                        try {
+                            restartVideoForFormatChange()
+                        } catch (e: Exception) {
+                            android.util.Log.e("SlingboxPlayer", "restartVideoForFormatChange failed", e)
+                        }
+                    }
+                ) { e ->
                     when (e.streamNumber) {
                         info.videoStreamNumber -> {
                             // Settings is open (or was, and resumeVideoForSettings()

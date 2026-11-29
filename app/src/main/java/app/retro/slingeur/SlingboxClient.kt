@@ -693,14 +693,24 @@ class SlingboxClient(
      * Like [readAndDecryptPacket], but additionally invokes [onEntry] for every
      * payload-parsing-info entry found in the packet (not just the ones that
      * needed decryption), so a caller can demux by ASF Stream Number instead of
-     * just getting back one flat blob. Returns false only at genuine end of
-     * stream (closed socket, short read, exception) -- a format-restart signal
-     * (see processSoloMsg) is tolerated unconditionally rather than ending the
-     * stream: the box emits it on its own whenever it has to actually restart
-     * its encoder mid-session (e.g. a resolution change, confirmed in practice;
-     * bitrate/framerate/etc. apply without one), and real Solo data just
-     * resumes right after on this same connection -- no reconnect needed. The
-     * box can also go quiet on video alone without any restart signal at all
+     * just getting back one flat blob. Returns false at genuine end of stream
+     * (closed socket, short read, exception) *and* on a Solo "format restart"
+     * signal (see processSoloMsg) -- the box emits that on its own whenever
+     * it has to actually restart its encoder mid-session (e.g. a resolution
+     * change, confirmed in practice; bitrate/framerate/etc. apply without
+     * one). This used to be tolerated in place (true, keep reading on the
+     * same connection) on the theory that it's a harmless, self-contained
+     * in-band event -- confirmed in practice instead (a stuck black screen,
+     * key frame never arriving) that it isn't: the marker almost certainly
+     * isn't padded to a full pksize-byte packet like ordinary data is, so
+     * every read after it stays misaligned with real packet boundaries,
+     * permanently, not just for one packet. [onFormatRestart] fires first so
+     * the caller can reset its own decoder state, then false routes through
+     * the same "please reconnect" path a genuine disconnect already does --
+     * see PlayerActivity's own reuseClient path for why that's cheap, and
+     * openStream()'s own GUID search for why it actually fixes the
+     * misalignment this needs. The box can also go quiet on video alone
+     * without any restart signal at all
      * (e.g. the source device powered off via IR) while audio keeps flowing
      * normally -- that's not handled here, since it's not actually a stream
      * problem; see PlayerActivity's own "No video" test-card logic.
@@ -712,14 +722,51 @@ class SlingboxClient(
      * branch does nothing to the raw bytes at all before forwarding them. See
      * [parseStandardAsfPacket].
      */
-    fun readAndDemuxPacket(pksize: Int, solo: Boolean, onEntry: (StreamEntry) -> Unit): Boolean {
+    fun readAndDemuxPacket(
+        pksize: Int,
+        solo: Boolean,
+        // Invoked (on this same call, before returning false -- see below)
+        // whenever this packet turned out to be the Solo wire protocol's
+        // own in-band "format restart" marker, or a later packet that
+        // looked like the stream had gone misaligned following one (see
+        // processSoloMsg's own SoloResult.Restart, and its own comment on
+        // the length<0 check for why the two get treated the same way).
+        // Lets the caller reset its own decoder state before the stream
+        // gets reopened just below.
+        onFormatRestart: () -> Unit = {},
+        onEntry: (StreamEntry) -> Unit
+    ): Boolean {
         return try {
             val sIn = streamIn ?: return false
             val raw = readFullyStream(sIn, pksize) ?: return false
             if (raw.size < 16) return false
             if (solo) {
-                processSoloMsg(raw, onEntry)
-                true
+                if (processSoloMsg(raw, onEntry) is SoloResult.Restart) {
+                    onFormatRestart()
+                    // false, not true -- this used to be tolerated in
+                    // place (true, keep reading on this same connection),
+                    // on the assumption the marker was a one-packet,
+                    // self-contained event. Confirmed in practice (a
+                    // stuck black screen, key frame never arriving) that
+                    // it isn't safe to assume that: this in-band message
+                    // most likely isn't padded out to a full pksize-byte
+                    // packet the way ordinary data packets are, so every
+                    // read after it stays misaligned with real packet
+                    // boundaries -- not just the next one, permanently --
+                    // until something finds a genuine boundary again.
+                    // Returning false here routes through the exact same
+                    // "stream ended, please reconnect" path a genuine
+                    // socket close already does, which (via
+                    // PlayerActivity's own reuseClient path) tries just
+                    // closeStream()+openStream() again first, cheaply --
+                    // and openStream() re-finds a real boundary by
+                    // searching for the ASF Data Object GUID, the same way
+                    // it does on first connect, which is exactly the
+                    // resync this situation actually needs.
+                    false
+                } else {
+                    true
+                }
             } else {
                 parseStandardAsfPacket(raw, onEntry)
                 true
@@ -897,6 +944,20 @@ class SlingboxClient(
 
         if ((pmode and -2) != RESTART_PMODE) {
             if (indexOf(msg, SLINGBOX_MAGIC_UTF16LE) >= 0) {
+                // Tested disabling this (treating the packet as ordinary
+                // data instead) on the theory that it might be an artifact
+                // of slingbox_server.py's own behavior rather than
+                // something the real box does -- confirmed instead, via a
+                // real crash, that this packet genuinely isn't laid out as
+                // an ordinary data packet at all: pad/pktt/pcnt (the normal
+                // header fields) read as garbage when this marker is
+                // present, which fed a nonsense `length` into
+                // ByteArray.copyOfRange and threw
+                // (IllegalArgumentException: "31 > -968685223", i.e.
+                // off=31 > a wildly negative off+length from length =
+                // 2970 - pad with pad itself garbage). Whatever the exact
+                // cause really is, this packet needs to be skipped, not
+                // parsed as entries -- restored.
                 log("Input video format changed, stream restarted.")
                 return SoloResult.Restart
             }
@@ -920,6 +981,50 @@ class SlingboxClient(
             if ((pmode and 1) == 0) {
                 off -= 2
                 length = 2970 - pad
+            }
+            // emitEntry()/emitGatedEntry() below only ever guard against
+            // `off + length` exceeding msg.size -- never against `length`
+            // itself being negative, which a garbage `pad` (length = 2970
+            // - pad, just above) can produce. A negative length slips
+            // straight past that guard (it only ever shrinks off+length,
+            // often into negative territory itself) and reaches
+            // msg.copyOfRange(off, off + length) with off > off + length,
+            // which throws IllegalArgumentException("$off > ${off +
+            // length}") -- confirmed in practice (twice, logcat8.txt and a
+            // later capture) as "31 > -968685223"/"31 > -977966727" at this
+            // exact call, each time shortly after a Solo "format restart"
+            // marker (see the indexOf(msg, SLINGBOX_MAGIC_UTF16LE) check
+            // above) -- but on a *different*, later packet, not the marker
+            // packet itself.
+            //
+            // That gap between the two is the real story: the marker
+            // message is most likely in-band and NOT padded out to a full
+            // pksize-byte packet the way ordinary data packets are, so
+            // readFullyStream's own "always read exactly pksize bytes"
+            // framing has no way to know it should read something shorter
+            // here. Once that happens, every read after it is misaligned
+            // by however many bytes short the marker actually was -- not
+            // just the next one, *permanently*, until something finds a
+            // genuine packet boundary again. A garbage length here is just
+            // whichever misaligned read happened to produce numbers
+            // extreme enough to trip this check; merely dropping the rest
+            // of *this* packet and continuing (confirmed in practice: key
+            // frame never arrives afterward, stuck on a black screen)
+            // leaves every later read exactly as misaligned as before,
+            // since nothing about that recovers real alignment. Escalating
+            // to SoloResult.Restart here -- same as the explicit marker
+            // case -- lets the caller close and reopen the stream
+            // connection instead: openStream() re-finds a genuine boundary
+            // by searching for the ASF Data Object GUID, the same way it
+            // does on first connect, rather than this function guessing at
+            // one with no idea what the in-band message's own true framing
+            // even is.
+            if (length < 0 || off + length > msg.size) {
+                android.util.Log.w(
+                    "SlingboxSolo",
+                    "entry at off=$off has invalid length=$length (pad=$pad, msg.size=${msg.size}); likely misaligned, requesting stream resync"
+                )
+                return SoloResult.Restart
             }
             fun emitEntry() {
                 if (onEntry != null && off + length <= msg.size) {
