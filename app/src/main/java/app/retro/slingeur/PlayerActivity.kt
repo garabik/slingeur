@@ -2605,6 +2605,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // down above, so there's no risk of an in-flight frame's output
             // firing late against entries pushed for whatever comes next.
             videoPtsMatcher.clear()
+            // Same reasoning as restartVideoForFormatChange()'s own
+            // identical call -- a PARAMS_CHANGED resume through this same
+            // pause can change resolution too, and mediaPacer's own queue
+            // needs purging for exactly the same reason (see its reset()'s
+            // own comment), not just videoPump/videoPtsMatcher above.
+            mediaPacer?.let { pacer ->
+                pacer.reset()
+                audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
+            }
             // Video genuinely stops rendering anything new for however
             // long Settings stays open, plus however long it then takes
             // to reach the next real key frame on return (longer still if
@@ -2904,6 +2913,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // call -- the codec is gone, so there's no in-flight output
             // left to desync against.
             videoPtsMatcher.clear()
+            // Also purge mediaPacer's own queue -- see its reset()'s own
+            // comment. Without this, a video (or audio) item queued before
+            // this restart but not yet dispatched could sit here for a long
+            // time, then get "jumped to" by a since-unrelated doResync()
+            // call and fed into the decoder this function just tore down
+            // and is about to recreate for what may be a different
+            // resolution -- confirmed in practice as the actual cause of
+            // "video slightly dark, then blackout, then bluish" after a
+            // resolution change, not a byte-alignment problem. Audio items
+            // dropped here were never fed to audioPump (only sat in this
+            // queue), so audioPtsMatcher needs the same per-stream drop
+            // pacer.reset() itself can't do alone (video's own matcher
+            // entries are already covered by the wholesale .clear() above).
+            mediaPacer?.let { pacer ->
+                pacer.reset()
+                audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
+            }
             // True, not false: unlike doResync()'s "draining" branch (which
             // has nothing better to go on), this event specifically means
             // SPS/PPS may no longer be valid, so a genuine key frame -- not
@@ -3749,6 +3775,15 @@ private class MediaPacer(
         // catches that case. Deliberately looser than AUTO_CATCHUP's 2s so
         // ordinary jitter/cushion delay can't trip it on its own.
         private const val DISPATCH_LATE_THRESHOLD_US = 700_000L
+        // How far behind "now" a freshly-submitted item's own computed pts
+        // can be before submit() treats it as stale enough to re-anchor
+        // against, rather than trusting the existing offsetUs -- see
+        // submit()'s own comment for why this is needed at all. Well above
+        // ordinary jitter/stall magnitudes (DISPATCH_LATE_THRESHOLD_US
+        // above), since this is specifically catching a cached boxTimeMs
+        // field (audioFrameTimeMs/videoFrameTimeMs in PlayerActivity) that
+        // went stale across a long stall or restart, not everyday lateness.
+        private const val STALE_SUBMIT_RESYNC_THRESHOLD_US = 3_000_000L
         // The opposite problem from AUTO_CATCHUP_THRESHOLD_US above: how far
         // beyond the deliberate cushion a newly-submitted item's own
         // schedule can sit before submit() itself starts throttling the
@@ -4092,6 +4127,30 @@ private class MediaPacer(
         if (offset == null) {
             offset = nowUs() + cushionUs - boxTimeMs * 1000
             offsetUs = offset
+        } else {
+            // Defensive re-anchor: an item landing already wildly overdue
+            // under the *existing* anchor, at the moment it's submitted
+            // (not later, from a real stall -- this is at submit() time,
+            // before this item has even reached the queue), means
+            // whichever cached box-time field fed it (audioFrameTimeMs/
+            // videoFrameTimeMs in PlayerActivity) is stale -- confirmed in
+            // practice, twice now: once as a 60+s-old item still sitting in
+            // this queue from well before a restart (fixed by reset()
+            // being called on restart/Settings-resolution-change), and
+            // again as a 26s-"overdue" item appearing moments *after* that
+            // same reset() -- i.e. a fresh submit() whose own boxTimeMs
+            // just happened to be older than whatever item had set the
+            // post-reset anchor a moment earlier. Re-anchoring on an item
+            // this overdue, the same way the very first post-reset item
+            // always does, is strictly safer than trusting an offset that's
+            // clearly not describing "now" for this stream correctly
+            // anymore: nothing legitimate should ever actually be seconds
+            // overdue the instant it's submitted, under normal operation.
+            val candidatePts = boxTimeMs * 1000 + offset
+            if (nowUs() - candidatePts > STALE_SUBMIT_RESYNC_THRESHOLD_US) {
+                offset = nowUs() + cushionUs - boxTimeMs * 1000
+                offsetUs = offset
+            }
         }
         val rawPts = boxTimeMs * 1000 + offset
         // audioScheduleCorrectionUs's sign says which side is ahead (see
@@ -4197,21 +4256,34 @@ private class MediaPacer(
     }
 
     /**
-     * Drops whatever's queued and resets pacing state (used on resync).
-     *
-     * Dead code again as of the latest doResync() swap -- "draining" calls
-     * fastDrainBuffer() + rebaseOffset() instead now (see their own
-     * comments): dropping the backlog outright caused visibly corrupted
-     * video (forced decoder restarts / broken reference chains) that
-     * turned out to be more disruptive than the burst-decode-throughput
-     * risk this was written to avoid, so the project moved back to not
-     * dropping. Kept (not deleted) because it's still a plausible tool for
-     * a genuine, large, can't-otherwise-recover backlog, which hasn't come
-     * up again since the dispatch-thread and resync-storm bugs that used
-     * to manufacture that symptom artificially were fixed -- if a real one
-     * ever does turn up, this is a reasonable thing to reach for.
+     * Drops whatever's queued and resets pacing state. Not used by
+     * doResync() itself (that still prefers fastDrainBuffer() +
+     * rebaseOffset()/rebaseOffsetOnceDrained() for the reasons in their own
+     * comments -- dropping outright is visibly more disruptive than
+     * draining for an ordinary tap/offset resync), but now called from
+     * PlayerActivity's own pauseVideoForSettings() and
+     * restartVideoForFormatChange(): confirmed in practice (the "late
+     * dispatch: ... item 6xxxxms overdue" log lines) as the fix for a real
+     * bug in both -- neither ever cleared this queue on its own, so a video
+     * key frame queued *before* a resolution change (box-side restart or a
+     * Settings round-trip) could sit here for a minute or more, then get
+     * "jumped to" by a since-unrelated doResync() call and fed straight
+     * into a decoder just reconfigured for the *new* resolution -- visibly
+     * corrupted output (dark/blackout/color-shifted frames), not a clean
+     * black screen, which is exactly what made it look like a resync bug
+     * rather than a stale-backlog one.
      */
     fun reset() {
+        // Counted (by stream) before clearing, same contract
+        // dropToLatestKeyFrameIfBuffered() already establishes via these
+        // same two fields -- callers that just orphaned a matcher entry
+        // for every item sitting here (pushed back when each item was
+        // first submitted, long before this queue itself saw it) need
+        // these counts to drop exactly that many, or every later pop
+        // returns a stale entry forever (see PtsMatcher.dropNewest()'s own
+        // comment).
+        lastDroppedVideoCount = queue.count { it.isVideo }
+        lastDroppedAudioCount = queue.size - lastDroppedVideoCount
         queue.clear()
         backlogSignaled = false
         offsetUs = null
