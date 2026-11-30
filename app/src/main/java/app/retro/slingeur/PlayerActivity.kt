@@ -70,6 +70,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var lastRateSampleAt = 0L
     private var lastRateSampleBytes = 0L
     private var lastDisplayedRateKbps = 0.0
+    // Same "count, sample once a second" pattern as bytesReceivedTotal/
+    // lastDisplayedRateKbps just above, but measuring what's actually
+    // arriving rather than what the box was asked for (SET_VIDEO_PARAMETERS'
+    // own FrameRate/AudioBitRate) -- see their own increment sites for why
+    // each is counted where it is.
+    @Volatile private var videoFramesReceivedTotal = 0L
+    private var lastRateSampleVideoFrames = 0L
+    private var lastDisplayedVideoFps = 0.0
+    @Volatile private var audioBytesReceivedTotal = 0L
+    private var lastRateSampleAudioBytes = 0L
+    private var lastDisplayedAudioRateKbps = 0.0
     // The latest message status() was given -- statusView itself now also
     // carries the live resolution/backlog/rate stats appended on each
     // debugTick, so this is kept separately rather than reading it back out
@@ -84,7 +95,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var quitButton: Button
     private lateinit var irFlashView: TextView
     private lateinit var clockView: TextView
+    private lateinit var brightnessFeedbackView: TextView
     private var irFlashHideRunnable: Runnable? = null
+    private var brightnessFeedbackHideRunnable: Runnable? = null
     private lateinit var irGrid: android.view.View
     private lateinit var rootFrame: android.view.View
 
@@ -576,11 +589,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             if (lastRateSampleAt == 0L) {
                 lastRateSampleAt = now
                 lastRateSampleBytes = bytesReceivedTotal
+                lastRateSampleVideoFrames = videoFramesReceivedTotal
+                lastRateSampleAudioBytes = audioBytesReceivedTotal
             } else if (now - lastRateSampleAt >= 1000) {
                 val elapsedSec = (now - lastRateSampleAt) / 1000.0
                 lastDisplayedRateKbps = (bytesReceivedTotal - lastRateSampleBytes) * 8.0 / 1024.0 / elapsedSec
+                lastDisplayedVideoFps = (videoFramesReceivedTotal - lastRateSampleVideoFrames) / elapsedSec
+                lastDisplayedAudioRateKbps = (audioBytesReceivedTotal - lastRateSampleAudioBytes) * 8.0 / 1024.0 / elapsedSec
                 lastRateSampleAt = now
                 lastRateSampleBytes = bytesReceivedTotal
+                lastRateSampleVideoFrames = videoFramesReceivedTotal
+                lastRateSampleAudioBytes = audioBytesReceivedTotal
             }
             debugInfoView.text = lastVideoDecoderName
             val keySuffix = if (debugMessagesEnabled && lastKeyDebugText.isNotEmpty()) "  $lastKeyDebugText" else ""
@@ -591,8 +610,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // from ordinary paced playback on this line -- worth flagging
             // directly rather than only inferring it from behavior.
             val controlSuffix = if (debugMessagesEnabled && controlModeActive) "  controlling" else ""
-            statusView.text = "%s   %dx%d  backlog %.0fKB  %.0f kb/s  A/V offset %+.2fs%s%s%s".format(
-                lastStatusMessage, lastVideoWidth, lastVideoHeight, backlogKB, lastDisplayedRateKbps, avOffsetSec, keySuffix, resyncSuffix, controlSuffix
+            statusView.text = "%s   %dx%d  %.1ffps  backlog %.0fKB  %.0f kb/s (audio %.0f)  A/V offset %+.2fs%s%s%s".format(
+                lastStatusMessage, lastVideoWidth, lastVideoHeight, lastDisplayedVideoFps, backlogKB,
+                lastDisplayedRateKbps, lastDisplayedAudioRateKbps, avOffsetSec, keySuffix, resyncSuffix, controlSuffix
             )
             if (clockView.visibility == android.view.View.VISIBLE) {
                 clockView.text = clockFormat.format(java.util.Date())
@@ -733,6 +753,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         quitButton = findViewById(R.id.quitButton)
         irFlashView = findViewById(R.id.irFlashView)
         clockView = findViewById(R.id.clockView)
+        brightnessFeedbackView = findViewById(R.id.brightnessFeedbackView)
         irGrid = findViewById(R.id.irGrid)
         // Default: the remote's buttons are NOT reachable by D-pad focus-
         // search at all, even while visible -- this is what keeps a stock
@@ -1130,6 +1151,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             irFlashHideRunnable = r
             uiHandler.postDelayed(r, 600)
         }
+    }
+
+    // Centered "NN%" readout while dragging the left-edge brightness strip
+    // (see onRootTouch's own brightnessDragActive branch) -- volume gets its
+    // feedback for free from AudioManager.FLAG_SHOW_UI's system OSD, but
+    // brightness here is a purely local window attribute with no built-in
+    // equivalent. Same transient-flash pattern as flashIrCommand() just
+    // above: already on the UI thread (a touch listener), so no
+    // runOnUiThread needed; a held drag keeps re-arming the hide timer
+    // instead of piling up redundant ones.
+    private fun flashBrightness(value: Float) {
+        brightnessFeedbackHideRunnable?.let { uiHandler.removeCallbacks(it) }
+        brightnessFeedbackView.text = "${(value * 100).toInt()}%"
+        brightnessFeedbackView.visibility = android.view.View.VISIBLE
+        val r = Runnable { brightnessFeedbackView.visibility = android.view.View.GONE }
+        brightnessFeedbackHideRunnable = r
+        uiHandler.postDelayed(r, 600)
     }
 
     // Shown together on tap: the remote grid, and the top bar (resolution/
@@ -1615,6 +1653,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     val attrs = window.attributes
                     attrs.screenBrightness = newBrightness
                     window.attributes = attrs
+                    flashBrightness(newBrightness)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -1727,12 +1766,38 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         aspectButton.text = when (s.aspectRatio) {
             "16:9" -> "16:9"
             "4:3" -> "4:3"
+            "zoom" -> "ZOOM"
             else -> "[]"
         }
         if (cw <= 0 || ch <= 0) return
         val lp = when (s.aspectRatio) {
             "16:9" -> fittedBox(cw, ch, 16, 9)
             "4:3" -> fittedBox(cw, ch, 4, 3)
+            "zoom" -> {
+                // Crops off "double windowboxing": an older 4:3 recording
+                // broadcast on a 16:9 channel gets pillarboxed (black bars
+                // left/right) to fill that 16:9 frame -- but if the 4:3
+                // recording itself was a 16:9 movie letterboxed for 4:3
+                // (black bars top/bottom, from an earlier 4:3-only
+                // broadcast), the real picture ends up as a centered
+                // sub-rectangle at exactly 3/4 width AND 3/4 height of the
+                // full 16:9 frame: the 4:3-in-16:9 pillarbox alone accounts
+                // for the 3/4 width (a 4:3 box is 3/4 as wide as a 16:9 one
+                // of the same height), and the 16:9-in-4:3 letterbox alone
+                // accounts for the 3/4 height (symmetric reasoning, swapping
+                // width/height) -- same 3/4 factor on both axes, from two
+                // independent causes. A uniform 4/3 zoom on top of an
+                // ordinary 16:9 fit exactly undoes that on both axes at
+                // once, leaving just the real picture, letterboxing/
+                // pillarboxing of its own only if *this* device's own
+                // screen isn't itself 16:9. Deliberately built on fittedBox()
+                // rather than the real stream resolution (lastVideoWidth/
+                // Height): this is a fixed geometric relationship between
+                // nested standard frame shapes, not something that varies
+                // with the box's own declared resolution.
+                val base = fittedBox(cw, ch, 16, 9)
+                FrameLayout.LayoutParams(base.width * 4 / 3, base.height * 4 / 3)
+            }
             else -> FrameLayout.LayoutParams(cw, ch) // "fit": fill the available area, no letterboxing
         }
         lp.gravity = Gravity.CENTER
@@ -1754,6 +1819,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val next = when (s.aspectRatio) {
             "4:3" -> "16:9"
             "16:9" -> "fit"
+            "fit" -> "zoom"
             else -> "4:3"
         }
         AppSettings.setAspectRatio(this, next)
@@ -1860,6 +1926,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         lastRateSampleAt = 0L
         lastRateSampleBytes = 0L
         lastDisplayedRateKbps = 0.0
+        videoFramesReceivedTotal = 0L
+        lastRateSampleVideoFrames = 0L
+        lastDisplayedVideoFps = 0.0
+        audioBytesReceivedTotal = 0L
+        lastRateSampleAudioBytes = 0L
+        lastDisplayedAudioRateKbps = 0.0
         runOnUiThread { noVideoImage.visibility = android.view.View.GONE; syncStatusVisibility() }
         keepAliveThread?.interrupt()
         mediaPacer?.shutdown()
@@ -2156,6 +2228,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         lastRateSampleAt = 0L
         lastRateSampleBytes = 0L
         lastDisplayedRateKbps = 0.0
+        videoFramesReceivedTotal = 0L
+        lastRateSampleVideoFrames = 0L
+        lastDisplayedVideoFps = 0.0
+        audioBytesReceivedTotal = 0L
+        lastRateSampleAudioBytes = 0L
+        lastDisplayedAudioRateKbps = 0.0
         videoPtsMatcher.clear()
         audioPtsMatcher.clear()
         audioPositionTracker.reset()
@@ -3012,6 +3090,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                                 // fresh mediaObjectOffset==0 doesn't get to fake that.
                                 lastVideoPacketAt = System.currentTimeMillis()
                                 if (videoAccum.size() > 0) {
+                                    videoFramesReceivedTotal++
                                     handleCompleteVideoFrame(videoAccum.toByteArray(), videoFrameTimeMs)
                                     videoAccum.reset()
                                 }
@@ -3083,6 +3162,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                                 // the one that just completed.
                                 audioFrameTimeMs = e.packetTimeMs
                             }
+                            audioBytesReceivedTotal += e.payload.size
                             audioAccum.write(e.payload)
                         }
                     }

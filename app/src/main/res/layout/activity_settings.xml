@@ -23,23 +23,23 @@
 
         <Spinner android:id="@+id/resolutionSpinner" android:layout_width="match_parent" android:layout_height="wrap_content" />
 
-        <TextView style="@style/FieldLabel" android:text="Frame rate" />
+        <TextView style="@style/FieldLabel" android:text="Frame rate (1-60)" />
         <EditText android:id="@+id/frameRateEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="FrameRate" android:inputType="number" />
 
-        <TextView style="@style/FieldLabel" android:text="Bitrate" />
+        <TextView style="@style/FieldLabel" android:text="Video bitrate [kbps] (50-8000)" />
         <EditText android:id="@+id/videoBandwidthEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="VideoBandwidth (bitrate)" android:inputType="number" />
 
-        <TextView style="@style/FieldLabel" android:text="Video smoothness" />
+        <TextView style="@style/FieldLabel" android:text="Video smoothness (0-64; 0=auto)" />
         <EditText android:id="@+id/videoSmoothnessEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="VideoSmoothness" android:inputType="number" />
 
-        <TextView style="@style/FieldLabel" android:text="Keyframe interval (seconds)" />
+        <TextView style="@style/FieldLabel" android:text="Keyframe interval [s] (1-30)" />
         <EditText android:id="@+id/iframeRateEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="IframeRate" android:inputType="number" />
 
-        <TextView style="@style/FieldLabel" android:text="Audio bit rate" />
+        <TextView style="@style/FieldLabel" android:text="Audio bitrate (16-96)" />
         <EditText android:id="@+id/audioBitRateEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="AudioBitRate" android:inputType="number" />
 
@@ -54,6 +54,8 @@
                 android:layout_marginStart="16dp" android:text="16:9" />
             <RadioButton android:id="@+id/aspectFit" android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:layout_marginStart="16dp" android:text="Fit" />
+            <RadioButton android:id="@+id/aspectZoom" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_marginStart="16dp" android:text="Zoom" />
         </RadioGroup>
 
         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"

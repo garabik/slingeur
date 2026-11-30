@@ -61,7 +61,7 @@ class SlingboxListActivity : Activity() {
                     resolution = 5,
                     frameRate = 30,
                     videoBandwidth = 500,
-                    videoSmoothness = 1,
+                    videoSmoothness = 0,
                     iframeRate = 15,
                     audioBitRate = 64
                 )
@@ -111,7 +111,7 @@ class SlingboxListActivity : Activity() {
         val port = editText("Port", InputType.TYPE_CLASS_NUMBER, card)
         port.setText(box.port.toString())
 
-        labeled("Password", card)
+        labeled("Admin password", card)
         val password = editText("Password", InputType.TYPE_TEXT_VARIATION_PASSWORD, card)
         password.setText(box.password)
 
@@ -136,23 +136,23 @@ class SlingboxListActivity : Activity() {
         resolution.setSelection(SlingboxResolution.indexOf(box.resolution))
         card.addView(resolution)
 
-        labeled("Frame rate", card)
+        labeled("Frame rate (1-60)", card)
         val frameRate = editText("FrameRate", InputType.TYPE_CLASS_NUMBER, card)
         frameRate.setText(box.frameRate.toString())
 
-        labeled("Bitrate", card)
+        labeled("Video bitrate [kbps] (50-8000)", card)
         val videoBandwidth = editText("VideoBandwidth (bitrate)", InputType.TYPE_CLASS_NUMBER, card)
         videoBandwidth.setText(box.videoBandwidth.toString())
 
-        labeled("Video smoothness", card)
+        labeled("Video smoothness (0-64; 0=auto)", card)
         val videoSmoothness = editText("VideoSmoothness", InputType.TYPE_CLASS_NUMBER, card)
         videoSmoothness.setText(box.videoSmoothness.toString())
 
-        labeled("Keyframe interval (seconds)", card)
+        labeled("Keyframe interval [s] (1-30)", card)
         val iframeRate = editText("IframeRate", InputType.TYPE_CLASS_NUMBER, card)
         iframeRate.setText(box.iframeRate.toString())
 
-        labeled("Audio bit rate", card)
+        labeled("Audio bitrate (16-96)", card)
         val audioBitRate = editText("AudioBitRate", InputType.TYPE_CLASS_NUMBER, card)
         audioBitRate.setText(box.audioBitRate.toString())
 
@@ -188,11 +188,11 @@ class SlingboxListActivity : Activity() {
                 videoSource = r.videoSource.text.toString().trim().toIntOrNull(),
                 slingboxType = SlingboxType.keyAt(r.type.selectedItemPosition),
                 resolution = SlingboxResolution.valueAt(r.resolution.selectedItemPosition),
-                frameRate = r.frameRate.text.toString().trim().toIntOrNull() ?: 30,
-                videoBandwidth = r.videoBandwidth.text.toString().trim().toIntOrNull() ?: 500,
-                videoSmoothness = r.videoSmoothness.text.toString().trim().toIntOrNull() ?: 1,
-                iframeRate = r.iframeRate.text.toString().trim().toIntOrNull() ?: 15,
-                audioBitRate = r.audioBitRate.text.toString().trim().toIntOrNull() ?: 64
+                frameRate = (r.frameRate.text.toString().trim().toIntOrNull() ?: 30).coerceIn(1, 60),
+                videoBandwidth = (r.videoBandwidth.text.toString().trim().toIntOrNull() ?: 500).coerceIn(50, 8000),
+                videoSmoothness = (r.videoSmoothness.text.toString().trim().toIntOrNull() ?: 0).coerceIn(0, 64),
+                iframeRate = (r.iframeRate.text.toString().trim().toIntOrNull() ?: 15).coerceIn(1, 30),
+                audioBitRate = (r.audioBitRate.text.toString().trim().toIntOrNull() ?: 64).coerceIn(16, 96)
             )
         }
         AppSettings.saveBoxes(this, boxes)

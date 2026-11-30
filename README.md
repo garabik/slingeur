@@ -109,7 +109,7 @@ less usability. Slinger custom remotes are not supported.
 * long-press c:  Toggle onscreen remote, make it navigable
 * long-press OK:    the same as long-press c
 * teletext key:     the same as long-press c
-* a / Captions: Cycle aspect ratio (16:9, 4:3, fit screen)
+* a / Captions: Cycle aspect ratio (16:9, 4:3, zoom 4/3, fit screen)
 
 For limited physical remotes (such as commonly used with Android TV), you can
 long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
@@ -122,6 +122,10 @@ Unmapped keys (volume, back, etc.) pass through to normal Android handling.
 Held keys don't flood the box with repeated IR sends, except panning, which
 repeats smoothly.
 
+Pressing a key or swiping screen switches to a "Controlling" mode (disables
+"Pace video to real time" below, drains the buffer) to have the lowest possible
+latency. This mode reverts to normal after 5 seconds of inactivity.
+
 Keyboard mapping is hardwired in `app/src/main/java/app/retro/slingeur/PlayerActivity.kt`
 
 ## Settings
@@ -129,8 +133,11 @@ Keyboard mapping is hardwired in `app/src/main/java/app/retro/slingeur/PlayerAct
 Some of the settings explained:
 
 * **Resolution**: 640×480 is the maximum supported on ProHD; to go further, you need Slingbox 350 etc. (untested)
+* **Frame rate**: asks Slingbox for this frame rate. Depends on the resolution. 30 or 25 is a good choice.
+* **Aspect ratio**: use this aspect ratio for the video. Fit -- fits the screen; Zoom -- assumes 16/9 and zooms to 4/3 of the size (for letterboxed 16:9 within 4:3 broadcasting)
 * **Video decoder**: use Auto or Hardware, unless you have problems
-* **Buffer size**: size of playback buffer, in video frames. Set to 0 for low latency and very stable network connection; a small number (2 or 3) is recommended.
+* **Buffer size**: size of playback buffer, in video frames. Set to 0 for low latency if you have very stable network connection; a small number (2 or 3) is recommended.
 * **Pace video to real time**: keep enabled, unless you want the lowest possible latency. If disabled, the frames are played as soon as they arrive, which results in stuttering and audio/video desync.
 * **Low latency mode**: instruct Android decoder to use low-latency mode, if available. Keep On, unless you have audio/video sync or other problems.
 * **Fast video resume**: if on, resume video immediately upon returning from the Settings (will be glitched until a next Key frame). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, keep On.
+

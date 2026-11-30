@@ -253,6 +253,27 @@
         </LinearLayout>
     </HorizontalScrollView>
 
+    <!-- Centered "NN%" readout while dragging the left-edge brightness
+         strip. Unlike volume (AudioManager.FLAG_SHOW_UI gives that its own
+         system OSD for free), this is a purely local window attribute with
+         no built-in feedback. See onRootTouch's brightnessDragActive
+         branch and flashBrightness(). -->
+    <TextView
+        android:id="@+id/brightnessFeedbackView"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="#A0000000"
+        android:paddingStart="20dp"
+        android:paddingEnd="20dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="10dp"
+        android:textColor="#FFFFFF"
+        android:textStyle="bold"
+        android:textSize="36sp"
+        android:visibility="gone"
+        android:text="" />
+
     <TextView
         android:id="@+id/statusView"
         android:layout_width="match_parent"

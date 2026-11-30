@@ -27,6 +27,7 @@ class SettingsActivity : Activity() {
     private lateinit var aspect43: RadioButton
     private lateinit var aspect169: RadioButton
     private lateinit var aspectFit: RadioButton
+    private lateinit var aspectZoom: RadioButton
     private lateinit var videoDecoderGroup: RadioGroup
     private lateinit var decoderAuto: RadioButton
     private lateinit var decoderHardware: RadioButton
@@ -60,6 +61,7 @@ class SettingsActivity : Activity() {
         aspect43 = findViewById(R.id.aspect43)
         aspect169 = findViewById(R.id.aspect169)
         aspectFit = findViewById(R.id.aspectFit)
+        aspectZoom = findViewById(R.id.aspectZoom)
         videoDecoderGroup = findViewById(R.id.videoDecoderGroup)
         decoderAuto = findViewById(R.id.decoderAuto)
         decoderHardware = findViewById(R.id.decoderHardware)
@@ -84,6 +86,7 @@ class SettingsActivity : Activity() {
         when (s.aspectRatio) {
             "16:9" -> aspect169.isChecked = true
             "fit" -> aspectFit.isChecked = true
+            "zoom" -> aspectZoom.isChecked = true
             else -> aspect43.isChecked = true
         }
         when (s.videoDecoder) {
@@ -116,11 +119,11 @@ class SettingsActivity : Activity() {
         AppSettings.updateActiveBox(this) { box ->
             box.copy(
                 resolution = SlingboxResolution.valueAt(resolutionSpinner.selectedItemPosition),
-                frameRate = intOf(frameRateEdit, 30),
-                videoBandwidth = intOf(videoBandwidthEdit, 500),
-                videoSmoothness = intOf(videoSmoothnessEdit, 1),
-                iframeRate = intOf(iframeRateEdit, 15),
-                audioBitRate = intOf(audioBitRateEdit, 64)
+                frameRate = intOf(frameRateEdit, 30).coerceIn(1, 60),
+                videoBandwidth = intOf(videoBandwidthEdit, 500).coerceIn(50, 8000),
+                videoSmoothness = intOf(videoSmoothnessEdit, 0).coerceIn(0, 64),
+                iframeRate = intOf(iframeRateEdit, 15).coerceIn(1, 30),
+                audioBitRate = intOf(audioBitRateEdit, 64).coerceIn(16, 96)
             )
         }
         // The rest of Snapshot still needs host/port/password/videoSource/
@@ -142,6 +145,7 @@ class SettingsActivity : Activity() {
             aspectRatio = when (aspectRatioGroup.checkedRadioButtonId) {
                 R.id.aspect169 -> "16:9"
                 R.id.aspectFit -> "fit"
+                R.id.aspectZoom -> "zoom"
                 else -> "4:3"
             },
             videoDecoder = when (videoDecoderGroup.checkedRadioButtonId) {

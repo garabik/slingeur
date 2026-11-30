@@ -225,7 +225,7 @@ object AppSettings {
             resolution = box?.resolution ?: 5,
             frameRate = box?.frameRate ?: 30,
             videoBandwidth = box?.videoBandwidth ?: 500,
-            videoSmoothness = box?.videoSmoothness ?: 1,
+            videoSmoothness = box?.videoSmoothness ?: 0,
             iframeRate = box?.iframeRate ?: 15,
             audioBitRate = box?.audioBitRate ?: 64,
             slingboxType = box?.slingboxType ?: "solo_pro_prohd",
@@ -293,7 +293,7 @@ object AppSettings {
                         resolution = o.optInt("resolution", 5),
                         frameRate = o.optInt("frameRate", 30),
                         videoBandwidth = o.optInt("videoBandwidth", 500),
-                        videoSmoothness = o.optInt("videoSmoothness", 1),
+                        videoSmoothness = o.optInt("videoSmoothness", 0),
                         iframeRate = o.optInt("iframeRate", 15),
                         audioBitRate = o.optInt("audioBitRate", 64)
                     )
@@ -317,7 +317,7 @@ object AppSettings {
             resolution = p.getInt(KEY_RESOLUTION, 5),
             frameRate = p.getInt(KEY_FRAME_RATE, 30),
             videoBandwidth = p.getInt(KEY_VIDEO_BANDWIDTH, 500),
-            videoSmoothness = p.getInt(KEY_VIDEO_SMOOTHNESS, 1),
+            videoSmoothness = p.getInt(KEY_VIDEO_SMOOTHNESS, 0),
             iframeRate = p.getInt(KEY_IFRAME_RATE, 15),
             audioBitRate = p.getInt(KEY_AUDIO_BIT_RATE, 64)
         )
