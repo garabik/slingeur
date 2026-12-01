@@ -2692,6 +2692,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 pacer.reset()
                 audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
             }
+            // See restartVideoForFormatChange()'s own identical call for
+            // why this is needed right alongside pacer.reset() above, not
+            // just for a PARAMS_CHANGED resolution change specifically --
+            // this runs on every Settings visit, FAST or not.
+            audioAccum.reset()
             // Video genuinely stops rendering anything new for however
             // long Settings stays open, plus however long it then takes
             // to reach the next real key frame on return (longer still if
@@ -3008,6 +3013,28 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 pacer.reset()
                 audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
             }
+            // Also discard whatever audio frame was mid-accumulation,
+            // rather than let the next mediaObjectOffset==0 flush it with
+            // its own (now stale) audioFrameTimeMs -- confirmed in practice
+            // (logcat10.txt) as a real bug: pacer.reset() just above nulls
+            // offsetUs, so whichever item submits *next* re-anchors the
+            // whole session's pacing against its own box timestamp. The
+            // box's own pktt clock apparently resets to a new baseline
+            // across exactly this kind of restart (same reasoning as
+            // restartAudioCodec()'s own identical audioAccum.reset() +
+            // rebaseOffset() pairing elsewhere in this file) -- a leftover
+            // pre-restart fragment's stale timestamp winning that race
+            // anchors the *entire rest of the session* against the *old*
+            // clock baseline, every later (correctly, newly-clocked) item
+            // then computing as wildly "overdue" against it forever, since
+            // nothing else ever re-anchors again. That's not just a
+            // cosmetic log line: submit()'s own defensive clamp (see its
+            // comment) papers over the ordering risk but, firing on nearly
+            // every single item for the rest of the session, also means
+            // real pacing is effectively disabled from this point on --
+            // confirmed as the actual cause of a lingering, if milder,
+            // audio distortion report even after that clamp was added.
+            audioAccum.reset()
             // True, not false: unlike doResync()'s "draining" branch (which
             // has nothing better to go on), this event specifically means
             // SPS/PPS may no longer be valid, so a genuine key frame -- not
@@ -3856,13 +3883,14 @@ private class MediaPacer(
         // ordinary jitter/cushion delay can't trip it on its own.
         private const val DISPATCH_LATE_THRESHOLD_US = 700_000L
         // How far behind "now" a freshly-submitted item's own computed pts
-        // can be before submit() treats it as stale enough to re-anchor
-        // against, rather than trusting the existing offsetUs -- see
-        // submit()'s own comment for why this is needed at all. Well above
-        // ordinary jitter/stall magnitudes (DISPATCH_LATE_THRESHOLD_US
-        // above), since this is specifically catching a cached boxTimeMs
-        // field (audioFrameTimeMs/videoFrameTimeMs in PlayerActivity) that
-        // went stale across a long stall or restart, not everyday lateness.
+        // can be before submit() clamps just that item's own pts forward
+        // instead of trusting it -- see submit()'s own comment for why
+        // this is needed, and why it deliberately only ever touches this
+        // one item, never the shared offsetUs anchor. Well above ordinary
+        // jitter/stall magnitudes (DISPATCH_LATE_THRESHOLD_US above), since
+        // this is specifically catching a cached boxTimeMs field
+        // (audioFrameTimeMs/videoFrameTimeMs in PlayerActivity) that went
+        // stale across a long stall or restart, not everyday lateness.
         private const val STALE_SUBMIT_RESYNC_THRESHOLD_US = 3_000_000L
         // The opposite problem from AUTO_CATCHUP_THRESHOLD_US above: how far
         // beyond the deliberate cushion a newly-submitted item's own
@@ -4207,32 +4235,39 @@ private class MediaPacer(
         if (offset == null) {
             offset = nowUs() + cushionUs - boxTimeMs * 1000
             offsetUs = offset
-        } else {
-            // Defensive re-anchor: an item landing already wildly overdue
-            // under the *existing* anchor, at the moment it's submitted
-            // (not later, from a real stall -- this is at submit() time,
-            // before this item has even reached the queue), means
-            // whichever cached box-time field fed it (audioFrameTimeMs/
-            // videoFrameTimeMs in PlayerActivity) is stale -- confirmed in
-            // practice, twice now: once as a 60+s-old item still sitting in
-            // this queue from well before a restart (fixed by reset()
-            // being called on restart/Settings-resolution-change), and
-            // again as a 26s-"overdue" item appearing moments *after* that
-            // same reset() -- i.e. a fresh submit() whose own boxTimeMs
-            // just happened to be older than whatever item had set the
-            // post-reset anchor a moment earlier. Re-anchoring on an item
-            // this overdue, the same way the very first post-reset item
-            // always does, is strictly safer than trusting an offset that's
-            // clearly not describing "now" for this stream correctly
-            // anymore: nothing legitimate should ever actually be seconds
-            // overdue the instant it's submitted, under normal operation.
-            val candidatePts = boxTimeMs * 1000 + offset
-            if (nowUs() - candidatePts > STALE_SUBMIT_RESYNC_THRESHOLD_US) {
-                offset = nowUs() + cushionUs - boxTimeMs * 1000
-                offsetUs = offset
-            }
         }
-        val rawPts = boxTimeMs * 1000 + offset
+        var rawPts = boxTimeMs * 1000 + offset
+        // Defensive clamp: an item landing already wildly overdue under the
+        // existing (otherwise still-correct) anchor means whichever cached
+        // box-time field fed it (audioFrameTimeMs/videoFrameTimeMs in
+        // PlayerActivity) is stale -- confirmed in practice, twice: once as
+        // a 60+s-old item still sitting in this queue from well before a
+        // restart (fixed by reset() being called on restart/Settings-
+        // resolution-change), and again as a 26s-"overdue" item appearing
+        // moments *after* that same reset() -- a fresh submit() whose own
+        // boxTimeMs just happened to be older than whatever item had set
+        // the post-reset anchor a moment earlier, with the anchor itself
+        // perfectly correct both times. Clamping only *this* item's own
+        // rawPts, not touching offsetUs, is deliberate: an earlier version
+        // of this fix re-anchored offsetUs itself on this condition, which
+        // -- being shared between both streams -- could shift the anchor
+        // *out from under* the other stream's own still-queued, not-yet-
+        // dispatched items, giving them a pts the dispatch thread's
+        // priority queue would then place *after* this newer item despite
+        // having been submitted first. Confirmed in practice as the actual
+        // cause of a real, if mild, audio reordering/"blurby" regression
+        // from that version. Clamping in place here instead only ever
+        // affects this one item -- never retroactively invalidates the
+        // ordering of anything already queued, from either stream.
+        if (nowUs() - rawPts > STALE_SUBMIT_RESYNC_THRESHOLD_US) {
+            android.util.Log.d(
+                "SlingboxPlayer",
+                "[pacer] stale submit clamped: %s item was %dms overdue".format(
+                    if (isVideo) "video" else "audio", (nowUs() - rawPts) / 1000
+                )
+            )
+            rawPts = nowUs() + cushionUs
+        }
         // audioScheduleCorrectionUs's sign says which side is ahead (see
         // its own field comment), but only ever used here to *delay* --
         // never advance -- whichever stream that is: delaying costs
