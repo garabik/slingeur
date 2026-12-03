@@ -1049,6 +1049,19 @@ class SlingboxClient(
             pcnt = 1
         }
 
+        // Diagnostic only (see its own check just after the loop): the end
+        // position (off+length) of whichever gated entry most recently
+        // computed `bts`. The carry capture below assumes msg's own
+        // physical tail is exactly that entry's own trailing bytes, which
+        // is only true if that entry was also the last one processed in
+        // this packet -- i.e. nothing (gated or not) followed it. Packets
+        // are already known to interleave audio/video entries (see
+        // pendingTailStreamNumber's own comment -- that's an intentional,
+        // already-handled case, not what this is checking), but nothing
+        // currently confirms a *non*-gated entry can't trail the last
+        // gated one, which this specific capture has no way to handle
+        // correctly if it happens.
+        var lastGatedEntryEnd = -1
         var p = 0
         while (p < (pcnt and 63)) {
             if (off > 2983) break
@@ -1148,6 +1161,7 @@ class SlingboxClient(
             if (sn == 0x82 || (sn and 63) == 1) {
                 if (objoff == 0) tbd = objsiz and -16
                 bts = (bco + length) and 15
+                lastGatedEntryEnd = off + length
                 val cbd = (bco + length) and -16
                 var resolvedTail: ByteArray? = null
                 if (cbd != 0) {
@@ -1190,6 +1204,22 @@ class SlingboxClient(
             }
             off += length
             p++
+        }
+
+        // See lastGatedEntryEnd's own comment. bts > 0 means the capture
+        // just below is about to assume msg's own tail is that entry's
+        // trailing bytes -- true only if lastGatedEntryEnd == msg.size,
+        // i.e. nothing else was processed after it. A mismatch here would
+        // mean the next packet's carry gets resolved against bytes that
+        // never belonged to the entry that actually produced them --
+        // garbled (not necessarily duplicated) audio/video right at that
+        // boundary, worth confirming or ruling out directly before trying
+        // to fix anything here.
+        if (bts > 0 && lastGatedEntryEnd in 0 until msg.size) {
+            android.util.Log.w(
+                "SlingboxSolo",
+                "carry capture mismatch: lastGatedEntryEnd=$lastGatedEntryEnd but msg.size=${msg.size} (bts=$bts); trailing bytes may be wrong"
+            )
         }
 
         var result = dco + msg

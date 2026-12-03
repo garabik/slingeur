@@ -252,7 +252,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // seconds (the user's own "say 2s" framing) and converted to a chunk
     // count near its one call site, since that's the unit
     // CodecInputPump actually counts in.
-    private val AUDIO_PENDING_DROP_TARGET_SEC = 2.0
+    //
+    // Lowered from 2.0: confirmed in practice (logcat12/13/14.txt) as a
+    // real gap -- a slow, sustained audio decode-throughput shortfall
+    // (aPending climbing into, and then staying in, roughly the 9-19
+    // range for a long stretch, sometimes a whole session, correlating
+    // with reported "scratchy"/"blurby" audio) never got anywhere near
+    // the old 2s-equivalent cap (62-93 chunks depending on sample rate),
+    // so this safety valve never engaged at all for exactly the case it
+    // was meant to catch. Comfortably under AUDIO_PUMP_STUCK_THRESHOLD's
+    // 20 (that watchdog is for a genuinely wedged decoder, a different
+    // failure mode -- this and that shouldn't be contending over the
+    // same range), while still well above ordinary healthy jitter.
+    private val AUDIO_PENDING_DROP_TARGET_SEC = 0.5
     // Watchdog thresholds for detecting a wedged audio decoder (see
     // restartAudioCodec()'s own comment) -- how high audioPump's
     // pendingCount must sit, and for how long continuously, before this is
@@ -2156,7 +2168,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // elsewhere (see PtsMatcher.dropOldest()'s own comment): this
                 // pump's own oldest entries are exactly audioPtsMatcher's
                 // oldest entries too, both built from submission order.
-                if (dropped > 0) audioPtsMatcher.dropOldest(dropped)
+                if (dropped > 0) {
+                    audioPtsMatcher.dropOldest(dropped)
+                    // Was silent before -- see AUDIO_PENDING_DROP_TARGET_SEC's
+                    // own comment for why this needed to actually start
+                    // firing; logging it now so it's visible whether/how
+                    // often it does.
+                    android.util.Log.d("SlingboxPlayer", "[audio] dropped $dropped oldest pending chunk(s), cap=$cap")
+                }
             }
         )
         mediaPacer = pacer
@@ -3935,6 +3954,26 @@ private class MediaPacer(
     // thread (the demux loop) -- a plain Long is fine, no atomics needed.
     private var nextSeq = 0L
 
+    // Monotonic floor on each stream's own final pts, enforced at the very
+    // end of submit() just below -- see that enforcement's own comment for
+    // why this exists at all (confirmed in practice, logcat17.txt: the slow
+    // corrector's own per-tick step genuinely inverting two same-stream
+    // items' dispatch order, not a stale-timestamp or anchor bug like the
+    // ones already fixed). Long.MIN_VALUE so the very first item of each
+    // stream is never clamped against anything.
+    //
+    // @Volatile, unlike nextSeq: submit() (the demux thread) is still the
+    // only writer during ordinary operation, but the dispatch thread's own
+    // rebaseOnDrainRequested handling also resets these (same reasoning as
+    // reset()/rebaseOffset() -- a stale floor must not survive whatever
+    // re-anchor just nulled offsetUs). A submit() racing that exact reset
+    // can at worst skip clamping the one item caught mid-reset, which is
+    // harmless (nothing stale is left for it to conflict with anyway, the
+    // same situation a reset floor is supposed to produce) -- not a data
+    // race that needs full synchronization, just safe visibility.
+    @Volatile private var lastSubmittedAudioPtsUs = Long.MIN_VALUE
+    @Volatile private var lastSubmittedVideoPtsUs = Long.MIN_VALUE
+
     // Ordered by ptsUs, NOT submission order -- submission order alone
     // isn't reliable here: an audio chunk usually completes (and reaches
     // submit()) in a single packet, while a video frame -- especially a key
@@ -4086,6 +4125,42 @@ private class MediaPacer(
     // own schedule legitimately put it this far out", which looks identical
     // from DISPATCH_LATE_THRESHOLD_US's own check below.
     @Volatile private var lastDispatchCallUs = 0L
+    // Dispatch-thread-only (like nextSeq in submit()'s own comment, just
+    // the mirror side of it) -- the pts and seq of the last item of each
+    // stream actually handed to onVideoSubmit/onAudioSubmit. Verifies what's
+    // fed toward each decoder is both monotonically non-decreasing by pts
+    // AND never the exact same item (same seq) twice. In principle neither
+    // can ever trip: queue.poll() physically removes an item, and nothing
+    // re-adds one that's already been dispatched
+    // (dropToLatestKeyFrameIfBuffered(), the one place a second thread --
+    // the demux thread, via doResync() -- touches this same queue
+    // concurrently, only ever recycles items it *itself* just polled back
+    // out of the still-undispatched queue, never one already handed off
+    // here), so consecutive same-stream dispatches must come out
+    // already-ordered and already-unique. This exists specifically to catch
+    // either failing directly, by measurement, rather than trusting that
+    // reasoning -- which already proved wrong twice before for the
+    // ordering half specifically (the anchor-poisoning bugs this same class
+    // had), and was never actually verified at all for the "never the same
+    // item twice" half until now.
+    //
+    // Deliberately only a *decrease* in pts (strict <), not merely a tie
+    // (<=, an earlier version of this check): an exact pts tie between two
+    // *different* items (different seq) is normal and expected, not a
+    // bug -- the box's own wire-protocol timestamp (pktt) is packet-level,
+    // coarser than individual audio-chunk granularity, so several distinct
+    // chunks legitimately sharing one pts is routine (confirmed in
+    // practice, logcat15.txt: ~3000 same-timestamp ties in one session,
+    // every single one a different, correctly-sequential seq, zero actual
+    // decreases and zero same-seq repeats) -- that's exactly the case seq
+    // as a tiebreaker exists to resolve correctly, not something to warn
+    // about. A same-seq repeat is checked and reported separately below,
+    // regardless of its pts (which, being the same item, will of course
+    // match too).
+    private var lastDispatchedAudioPtsUs: Long? = null
+    private var lastDispatchedVideoPtsUs: Long? = null
+    private var lastDispatchedAudioSeq: Long? = null
+    private var lastDispatchedVideoSeq: Long? = null
     private val thread: Thread = Thread {
         try {
             while (running) {
@@ -4159,12 +4234,71 @@ private class MediaPacer(
                     }
                 }
                 // Actually due now (or skipWait) -- remove and dispatch it.
-                // Re-polling rather than reusing `item` by reference: submit()
-                // only ever runs on the one demux thread, so nothing else can
-                // have changed the head in between; this is just the
-                // disciplined way to finally consume what was only peeked at
-                // above.
+                // Re-polling rather than reusing `item` by reference: the
+                // queue is a PriorityBlockingQueue, so this poll() is always
+                // safe regardless of what else touched the queue between
+                // the peek() above and here. That isn't purely academic:
+                // dropToLatestKeyFrameIfBuffered() (via doResync(), on the
+                // demux thread) *can* drain and re-populate this same queue
+                // concurrently with this loop -- it only ever recycles
+                // items it finds still sitting here (never one already
+                // dispatched, so this can't itself cause a duplicate -- see
+                // lastDispatchedAudioSeq/lastDispatchedVideoSeq's own
+                // comment), but it does mean `taken` here is not guaranteed
+                // to be the exact same item `item` referred to above; its
+                // own waitUs was never rechecked against whatever the head
+                // actually is by the time this runs. A harmless staleness
+                // in the worst case (the priority queue still guarantees
+                // whatever's returned is the smallest available right now),
+                // not the "nothing else can have changed" guarantee this
+                // comment used to claim.
                 val taken = queue.poll() ?: continue
+                // See lastDispatchedAudioPtsUs/lastDispatchedVideoPtsUs's
+                // own field comment -- checked right here, before handing
+                // off, since this is the one place both streams' pts are
+                // still available (onVideoSubmit/onAudioSubmit only get
+                // the raw bytes, nothing to check against downstream).
+                if (taken.isVideo) {
+                    val last = lastDispatchedVideoPtsUs
+                    val lastSeq = lastDispatchedVideoSeq
+                    if (last != null && taken.seq == lastSeq) {
+                        android.util.Log.w(
+                            "SlingboxPlayer",
+                            "[pacer] video dispatch DUPLICATE (same item twice): pts %dus (rawPts=%d, seq=%d)".format(
+                                taken.ptsUs, taken.rawPtsUs, taken.seq
+                            )
+                        )
+                    } else if (last != null && taken.ptsUs < last) {
+                        android.util.Log.w(
+                            "SlingboxPlayer",
+                            "[pacer] video dispatch order violation: pts %dus < previous %dus (rawPts=%d, seq=%d, prevSeq=%d)".format(
+                                taken.ptsUs, last, taken.rawPtsUs, taken.seq, lastSeq ?: -1
+                            )
+                        )
+                    }
+                    lastDispatchedVideoPtsUs = taken.ptsUs
+                    lastDispatchedVideoSeq = taken.seq
+                } else {
+                    val last = lastDispatchedAudioPtsUs
+                    val lastSeq = lastDispatchedAudioSeq
+                    if (last != null && taken.seq == lastSeq) {
+                        android.util.Log.w(
+                            "SlingboxPlayer",
+                            "[pacer] audio dispatch DUPLICATE (same item twice): pts %dus (rawPts=%d, seq=%d)".format(
+                                taken.ptsUs, taken.rawPtsUs, taken.seq
+                            )
+                        )
+                    } else if (last != null && taken.ptsUs < last) {
+                        android.util.Log.w(
+                            "SlingboxPlayer",
+                            "[pacer] audio dispatch order violation: pts %dus < previous %dus (rawPts=%d, seq=%d, prevSeq=%d)".format(
+                                taken.ptsUs, last, taken.rawPtsUs, taken.seq, lastSeq ?: -1
+                            )
+                        )
+                    }
+                    lastDispatchedAudioPtsUs = taken.ptsUs
+                    lastDispatchedAudioSeq = taken.seq
+                }
                 val callStartUs = nowUs()
                 if (taken.isVideo) onVideoSubmit(taken.data) else onAudioSubmit(taken.data)
                 lastDispatchCallUs = nowUs() - callStartUs
@@ -4193,6 +4327,9 @@ private class MediaPacer(
                     if (fastDrain) fastDrain = false
                     if (rebaseOnDrainRequested) {
                         offsetUs = null
+                        // See reset()/rebaseOffset()'s own identical pair.
+                        lastSubmittedAudioPtsUs = Long.MIN_VALUE
+                        lastSubmittedVideoPtsUs = Long.MIN_VALUE
                         rebaseOnDrainRequested = false
                     }
                 }
@@ -4338,7 +4475,36 @@ private class MediaPacer(
             } catch (_: InterruptedException) {
             }
         }
-        queue.add(QueuedItem(pts, rawPts, seq, isVideo, isKeyFrame, data))
+        // Monotonic floor, per stream, on the actual dispatch-ordering key
+        // (pts, not rawPts -- this must never affect rawPts, the one basis
+        // excessBacklogUs/MAX_SCHEDULE_AHEAD_US above both still need
+        // correction-independent). Confirmed in practice (logcat17.txt) as
+        // a real, if small (tens of ms), source of genuine same-stream
+        // reordering distinct from every anchor/timestamp bug fixed so
+        // far: audioScheduleCorrectionUs (read fresh, right above) can
+        // change by up to STEP_CAP_US between two submissions of the same
+        // stream close enough together that their own natural pts gap is
+        // smaller than that change -- observed as audio items landing a
+        // few tens of ms *behind* the item submitted just before them,
+        // which the dispatch thread's priority queue then (correctly, by
+        // its own ordering contract) plays back-to-front relative to
+        // submission order. Clamping up to the previous item's own pts
+        // here (a tie, not a fabricated new value -- seq already breaks
+        // ties correctly) prevents that regardless of which exact cause
+        // produced the dip, the same way the stale-submit clamp above
+        // already does for a different cause.
+        val monotonicPts = if (isVideo) {
+            val floor = lastSubmittedVideoPtsUs
+            val p = if (pts < floor) floor else pts
+            lastSubmittedVideoPtsUs = p
+            p
+        } else {
+            val floor = lastSubmittedAudioPtsUs
+            val p = if (pts < floor) floor else pts
+            lastSubmittedAudioPtsUs = p
+            p
+        }
+        queue.add(QueuedItem(monotonicPts, rawPts, seq, isVideo, isKeyFrame, data))
         val oldestQueuedRawPts = queue.peek()?.rawPtsUs
         // Subtracts the deliberate cushion before comparing to the
         // threshold -- without this, a larger cushion setting makes
@@ -4402,6 +4568,12 @@ private class MediaPacer(
         queue.clear()
         backlogSignaled = false
         offsetUs = null
+        // offsetUs is about to be re-anchored from scratch by whatever
+        // submits next (fresh, small box-time-relative values) -- these
+        // floors, from before this reset, would otherwise clamp every
+        // later item up to a now-meaningless, much larger stale pts.
+        lastSubmittedAudioPtsUs = Long.MIN_VALUE
+        lastSubmittedVideoPtsUs = Long.MIN_VALUE
         // No longer zeroes audioScheduleCorrectionUs here (used to, on the
         // reasoning that a resync's own cause could be exactly what the
         // correction was reacting to, so it should start over cleanly
@@ -4446,6 +4618,13 @@ private class MediaPacer(
      */
     fun rebaseOffset() {
         offsetUs = null
+        // See reset()'s own identical pair of assignments -- the point of
+        // nulling offsetUs is to let the next submitted item re-anchor
+        // freely; a stale floor from before this call could otherwise
+        // clamp that fresh anchor right back up to the bias this exists to
+        // remove.
+        lastSubmittedAudioPtsUs = Long.MIN_VALUE
+        lastSubmittedVideoPtsUs = Long.MIN_VALUE
     }
 
     /**
