@@ -205,6 +205,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var activeVideoSmoothness = -1
     @Volatile private var activeIframeRate = -1
     @Volatile private var activeAudioBitRate = -1
+    // Buffer size (bufferFrames) is a purely local/global setting, never
+    // sent to the box at all -- unlike the fields just above, it was never
+    // part of onActivityResult's "did anything stream-affecting change"
+    // check, so a buffer-size-only change used to go completely unnoticed
+    // until the next full reconnect (MediaPacer's own cushionUs is set
+    // once at construction and never revisited otherwise). Tracked here
+    // the same way so resumeVideoForSettings() can detect and apply a
+    // change live, independent of whatever that other check decides.
+    @Volatile private var activeBufferFrames = -1
+    // Same story as activeBufferFrames just above, for "Pace video to
+    // real time" -- also local-only, also never part of the
+    // stream-affecting check, and submitVideoFrame/submitAudioFrame/
+    // doResync() used to read the session-start Snapshot's own
+    // s.pacingEnabled directly (frozen for the whole session, same gap
+    // bufferFrames had) rather than this.
+    @Volatile private var activePacingEnabled = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var hideControlsRunnable: Runnable? = null
@@ -249,8 +265,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // How much pending (not-yet-decoded) audio CodecInputPump.
     // dropOldestIfExceeding() tolerates before skipping ahead -- see its
     // own comment for why this exists only for audio. Expressed in
-    // seconds (the user's own "say 2s" framing) and converted to a chunk
-    // count near its one call site, since that's the unit
+    // seconds and converted to a chunk count near its one call site
+    // (clamped there to stay above AUDIO_PUMP_STUCK_THRESHOLD -- see that
+    // call site's own comment for why), since that's the unit
     // CodecInputPump actually counts in.
     //
     // Lowered from 2.0: confirmed in practice (logcat12/13/14.txt) as a
@@ -260,21 +277,28 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // with reported "scratchy"/"blurby" audio) never got anywhere near
     // the old 2s-equivalent cap (62-93 chunks depending on sample rate),
     // so this safety valve never engaged at all for exactly the case it
-    // was meant to catch. Comfortably under AUDIO_PUMP_STUCK_THRESHOLD's
-    // 20 (that watchdog is for a genuinely wedged decoder, a different
-    // failure mode -- this and that shouldn't be contending over the
-    // same range), while still well above ordinary healthy jitter.
+    // was meant to catch.
     private val AUDIO_PENDING_DROP_TARGET_SEC = 0.5
     // Watchdog thresholds for detecting a wedged audio decoder (see
     // restartAudioCodec()'s own comment) -- how high audioPump's
     // pendingCount must sit, and for how long continuously, before this is
     // treated as "the codec stopped responding" rather than ordinary
     // async depth or a brief, self-resolving backlog. Comfortably above
-    // normal pipeline depth (0-2) and comfortably below
-    // dropOldestIfExceeding()'s own cap (~62 chunks at 32kHz for
-    // AUDIO_PENDING_DROP_TARGET_SEC=2.0), so this fires well before that
-    // cap would otherwise mask a genuinely wedged codec behind a
-    // steady-looking, capped number.
+    // normal pipeline depth (0-2). Must also stay comfortably *below*
+    // dropOldestIfExceeding()'s own cap (its call site clamps for exactly
+    // this) -- dropOldestIfExceeding() runs on every single audio
+    // submission regardless of decoder health, continuously trimming
+    // pendingCount back down to at most its own cap, so pendingCount can
+    // never exceed that cap by any real margin. If this threshold were
+    // ever at or above that cap, it would become permanently unreachable
+    // -- a genuinely wedged decoder would just have its backlog
+    // continuously trimmed (silently losing audio) forever, never once
+    // seen sitting above this threshold long enough to trigger
+    // restartAudioCodec(). Confirmed as a real, if briefly introduced,
+    // regression: lowering AUDIO_PENDING_DROP_TARGET_SEC to 0.5 above
+    // computed a cap of 15 at 32kHz (a real sample rate seen in
+    // practice), already below this 20 -- fixed at the cap's own call
+    // site, not by changing this value.
     private val AUDIO_PUMP_STUCK_THRESHOLD = 20
     private val AUDIO_PUMP_STUCK_TIMEOUT_MS = 4000L
     private val clockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
@@ -542,11 +566,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // seconds straight with pumpsQuiet/pumpsCalmEnough true
                     // nearly the whole time (so not gate-blocked, genuinely capped) --
                     // the real bias at some bitrates needs more than 300ms
-                    // to close. +600ms is a deliberate further experiment,
-                    // not a known-safe value -- watch logcat for
-                    // AudioFlinger "BUFFER TIMEOUT" / AudioTrack "disabled
-                    // due to previous underrun" if audio glitches at this
-                    // setting. A gap larger than 1.5s (confirmed in
+                    // to close. +600ms was a deliberate further experiment
+                    // at first, not a known-safe value -- now confirmed in
+                    // practice (logcat10/11/15.txt) to sometimes actually
+                    // cause the predicted AudioTrack "disabled due to
+                    // previous underrun, restarting" (its own hardware
+                    // buffer, much smaller than 600ms, running dry before
+                    // deliberately-delayed data arrives) -- but accepted
+                    // explicitly as the better trade: a brief, occasional,
+                    // tap-triggered scratch/click at the underrun boundary,
+                    // against a residual A/V offset that otherwise doesn't
+                    // close at all. A gap larger than 1.5s (confirmed in
                     // practice, logcat8.txt: -1.7 to -2s, and once -4.7s)
                     // still can't be fully closed by this alone -- it'll
                     // climb to the cap and stop there, leaving a residual --
@@ -652,8 +682,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // feedback -- a tap, a channel swipe, or any hardware/on-screen key
     // that actually sends an IR command (see enterOrExtendControlMode(),
     // called from onTap() and sendIr()). Checked by submitVideoFrame/
-    // submitAudioFrame (session thread) alongside s.pacingEnabled, so a
-    // true value here bypasses MediaPacer's real-time scheduling
+    // submitAudioFrame (session thread) alongside activePacingEnabled, so
+    // a true value here bypasses MediaPacer's real-time scheduling
     // entirely, same as the "Pace to real-time" setting being off, but
     // temporary and automatic rather than a standing user choice.
     @Volatile private var controlModeActive = false
@@ -2041,6 +2071,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         activeVideoSmoothness = s.videoSmoothness
         activeIframeRate = s.iframeRate
         activeAudioBitRate = s.audioBitRate
+        activeBufferFrames = s.bufferFrames
+        activePacingEnabled = s.pacingEnabled
         cachedSps = null
         cachedPps = null
         // Stale values from a previous session shouldn't leak into a brand
@@ -2158,7 +2190,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // "roughly AUDIO_PENDING_DROP_TARGET_SEC" is close enough.
                 val rate = audioSampleRateForTimestamp
                 val cap = if (rate > 0) {
-                    (AUDIO_PENDING_DROP_TARGET_SEC * rate / 1024.0).toInt().coerceAtLeast(8)
+                    // coerceAtLeast floor is AUDIO_PUMP_STUCK_THRESHOLD-based,
+                    // not a small fixed number -- found via a comment audit,
+                    // then confirmed as a real bug, not just stale prose:
+                    // dropOldestIfExceeding(cap) runs on every single audio
+                    // submission regardless of decoder health, trimming
+                    // pendingCount back down to at most `cap` every time --
+                    // so pendingCount can *never* exceed cap by any real
+                    // margin. At AUDIO_PENDING_DROP_TARGET_SEC=0.5, 32kHz
+                    // (a real sample rate seen in practice) computes cap=15,
+                    // *below* AUDIO_PUMP_STUCK_THRESHOLD's 20 -- meaning that
+                    // watchdog became unreachable at that rate the moment
+                    // this cap was lowered: a genuinely wedged decoder would
+                    // just have its backlog continuously trimmed (silently
+                    // losing audio) forever, never once seen sitting above
+                    // 20 long enough to trigger restartAudioCodec(). Margin
+                    // of +5 keeps the two mechanisms clearly separated the
+                    // way AUDIO_PUMP_STUCK_THRESHOLD's own comment describes,
+                    // at the cost of this specific safety valve engaging a
+                    // little later than a pure 0.5s computation would at low
+                    // sample rates -- a materially better trade than the
+                    // watchdog going silently unreachable.
+                    (AUDIO_PENDING_DROP_TARGET_SEC * rate / 1024.0).toInt()
+                        .coerceAtLeast(AUDIO_PUMP_STUCK_THRESHOLD + 5)
                 } else {
                     80
                 }
@@ -2179,20 +2233,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         )
         mediaPacer = pacer
-        // One-shot, early-session re-anchor -- see MediaPacer.rebaseOffset()'s
-        // own comment for the evidence (logcat.txt, logcat1.txt) that the
-        // anchor established from whichever item happens to submit first in
-        // a session can bake in a one-time bias large enough to pin the
-        // slow corrector at its own cap for 20+ seconds, that a later
-        // resync (a tap, confirmed in practice as reliably producing a much
-        // smaller residual) then fixes just by re-anchoring. 4s is a guess
-        // at "comfortably after the first real frame has rendered and
-        // basic startup dynamics have begun, but before the corrector's own
-        // climb (seen taking ~6-10s to reach its cap) gets very far" --
-        // captures `pacer` directly (not mediaPacer?), so a stale callback
-        // left over from a session that already ended/restarted just
-        // no-ops against the old, by-then-irrelevant instance.
-        uiHandler.postDelayed({ pacer.rebaseOffset() }, 4000)
 
         keepAliveThread = Thread {
             try {
@@ -2243,6 +2283,53 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // until the codec is technically running -- reset per session since
         // it's a class field, not a local.
         firstVideoFrameRendered = false
+        // One-shot, early-session re-anchor -- see MediaPacer.rebaseOffset()'s
+        // own comment for the evidence (logcat.txt, logcat1.txt) that the
+        // anchor established from whichever item happens to submit first in
+        // a session can bake in a one-time bias large enough to pin the
+        // slow corrector at its own cap for 20+ seconds, that a later
+        // resync (a tap, confirmed in practice as reliably producing a much
+        // smaller residual) then fixes just by re-anchoring. 4s is a guess
+        // at "comfortably after the first real frame has rendered and
+        // basic startup dynamics have begun, but before the corrector's own
+        // climb (seen taking ~6-10s to reach its cap) gets very far" --
+        // captures `pacer` directly (not mediaPacer?), so a stale callback
+        // left over from a session that already ended/restarted just
+        // no-ops against the old, by-then-irrelevant instance.
+        //
+        // The 4s delay used to be measured from pacer construction (a few
+        // lines up) instead of from the actual event its own reasoning
+        // describes ("after the first real frame has rendered") --
+        // confirmed in practice (logcat18.txt) as a real bug: whenever
+        // LOGIN/key-exchange/stream-open negotiation alone takes longer
+        // than 4s (observed: ~7.6s in that capture), this fired into a
+        // still-empty pacer (offsetUs already null, so rebaseOffset() was
+        // a pure no-op) well before anything had even established the
+        // one-time-biased anchor this exists to fix -- leaving that
+        // session's real bias never corrected for its entire run
+        // (avOffsetSec pinned ~0.5-0.7s, corr pinned at its own +600ms
+        // cap, for 30+ seconds straight with no tap to fix it). Polling
+        // for firstVideoFrameRendered first (reset just above, so this
+        // genuinely reflects *this* session, not a stale value from the
+        // last one), bounded so an audio-only session (which never sets
+        // it) doesn't poll forever, ties the 4s delay to the event it was
+        // always meant to follow instead of to session setup's own,
+        // highly variable duration.
+        var rebaseWaitedMs = 0
+        fun scheduleRebaseAfterFirstFrame() {
+            if (firstVideoFrameRendered) {
+                uiHandler.postDelayed({ pacer.rebaseOffset() }, 4000)
+            } else if (rebaseWaitedMs < 15000) {
+                rebaseWaitedMs += 250
+                uiHandler.postDelayed({ scheduleRebaseAfterFirstFrame() }, 250)
+            }
+            // Past 15s with no video at all (audio-only session, or video
+            // that genuinely never started) -- give up silently. The bias
+            // this targets is specifically video's own first-frame
+            // reassembly cost, so there's nothing to fix if that never
+            // happened.
+        }
+        scheduleRebaseAfterFirstFrame()
         bytesReceivedTotal = 0L
         lastRateSampleAt = 0L
         lastRateSampleBytes = 0L
@@ -2292,7 +2379,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // Pushed regardless of pacing, so videoPtsMatcher stays correct
             // either way -- see debugTick's measured A/V offset.
             videoPtsMatcher.push(boxTimeMs)
-            if (s.pacingEnabled && !controlModeActive) {
+            if (activePacingEnabled && !controlModeActive) {
                 pacer.submitVideo(bytes, isKeyFrame, boxTimeMs)
             } else {
                 videoPump?.submit(PendingFrame(bytes))
@@ -2304,7 +2391,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // queue rather than going straight to the decoder unpaced.
         fun submitAudioFrame(bytes: ByteArray, boxTimeMs: Long) {
             audioPtsMatcher.push(boxTimeMs)
-            if (s.pacingEnabled && !controlModeActive) {
+            if (activePacingEnabled && !controlModeActive) {
                 pacer.submitAudio(bytes, boxTimeMs)
             } else {
                 audioPump?.submit(PendingFrame(bytes))
@@ -2390,21 +2477,32 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // that has nothing to actually jump to.
         fun doResync() {
             lastResyncAtMs = System.currentTimeMillis()
-            if (!s.pacingEnabled) {
-                // With pacing off, frames bypass MediaPacer entirely (see
-                // submitVideoFrame/submitAudioFrame above), so its queue is
-                // always empty here -- dropToLatestKeyFrameIfBuffered() and
-                // fastDrainBuffer() below are both no-ops in that case (see
-                // their own doc comments), and a tap would otherwise do
-                // nothing at all. The actual backlog from a stall sits in
-                // videoPump/audioPump's own pending-frame queues and
-                // AudioTrack's hardware buffer instead -- drop those
-                // directly. No key frame is kept in hand this way (unlike
-                // the pacer's own jump-to-keyframe path below), so still
-                // wait for a fresh one before resuming video.
+            if (!activePacingEnabled && !controlModeActive) {
+                // Pacing is off and control mode isn't active either --
+                // frames already bypass MediaPacer entirely (see
+                // submitVideoFrame/submitAudioFrame above), so its own
+                // queue is guaranteed to always be empty; there's nothing
+                // in it to jump to or hand off. Only the pumps' own
+                // already-dispatched backlog and the AudioTrack hardware
+                // buffer can still hold anything worth clearing here.
+                // controlModeActive's own bypass is temporary, not
+                // permanent like this one -- it gets its own handling
+                // further down instead, since whatever was already queued
+                // in the pacer from *before* control mode started doesn't
+                // just disappear the way it does here.
                 lastResyncKind = "drop backlog"
                 videoAccum.reset()
                 audioAccum.reset()
+                pacer.reset()
+                // See restartVideoForFormatChange()/pauseVideoForSettings()'s
+                // own identical pairing with reset() -- a whole-queue
+                // discard removes the *newest* matcher entries (anything
+                // older has already been dispatched and popped by the
+                // decoder's own output callback), unlike
+                // dropToLatestKeyFrameIfBuffered()'s own partial discard
+                // just below (dropOldest(), for the prefix it drops).
+                videoPtsMatcher.dropNewest(pacer.lastDroppedVideoCount)
+                audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
                 // Dropped frames here were already pushed to these matchers
                 // (submitVideoFrame/submitAudioFrame run before the pump
                 // ever sees them) but will now never reach the matching
@@ -2429,6 +2527,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 status("Resynced: dropped backlog.")
                 return
             }
+            // Either pacing is genuinely on, or controlModeActive is
+            // bypassing it temporarily (see its own field comment) -- in
+            // both cases the pacer's queue can genuinely hold something
+            // worth jumping to right now (controlModeActive doesn't
+            // retroactively empty whatever was already queued from
+            // *before* it started), so always check for a buffered key
+            // frame first regardless of which one brought us here.
             if (!pacer.dropToLatestKeyFrameIfBuffered()) {
                 // Nothing to jump to in the pacer's own queue -- still
                 // worth draining the deliberate buffer cushion (see
@@ -2477,8 +2582,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // rebaseOffset() caused here specifically (see its own
                 // comment for why the timing matters when it's paired with
                 // fastDrainBuffer() like this).
-                pacer.fastDrainBuffer()
-                pacer.rebaseOffsetOnceDrained()
+                //
+                // Not used at all, though, while controlModeActive: that
+                // only speeds up the pacer's own dispatch thread, which
+                // would still be the one actually sending this backlog to
+                // the pumps -- concurrently with whatever's now being fed
+                // directly into those same pumps by the bypass path
+                // (submitVideoFrame/submitAudioFrame) for the rest of
+                // control mode's duration. Same race as the key-frame-jump
+                // case just above, so the same remedy applies: drain
+                // straight to the pumps here and now instead.
+                if (controlModeActive) {
+                    pacer.drainAndDispatchNow()
+                } else {
+                    pacer.fastDrainBuffer()
+                    pacer.rebaseOffsetOnceDrained()
+                }
                 // A decode-side bottleneck (see debugTick's own
                 // avOffsetSec-driven trigger) backs up *here* -- in
                 // videoPump's own pending-frame queue, not in the pacer's
@@ -2537,17 +2656,33 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // delta frame's reference is intact. requireKeyFrameToStart
                 // =false here is just correct, not a tolerated glitch.
                 //
-                // This reset() itself IS a small, likely-unavoidable drop,
-                // though: whatever NAL fragments were mid-accumulation for
-                // the one frame that happened to be arriving at the exact
-                // moment the tap landed are discarded here, with no way to
-                // resume a partial frame after this. At most one frame's
-                // worth, and only ever the one frame "in flight" at that
-                // instant -- but if some later, kept frame references that
-                // specific skipped one, this is still a real, if small and
-                // bounded, candidate for whatever glitching remains after
-                // the bigger drops above are gone.
-                videoAccum.reset()
+                // videoAccum.reset()/videoStarted=false used to run
+                // unconditionally here, discarding whatever NAL fragments
+                // were mid-accumulation for the one frame arriving at the
+                // exact moment the tap landed, with no way to resume a
+                // partial frame afterward -- reasoned at the time as "a
+                // small, likely-unavoidable drop" since a later frame
+                // referencing that specific discarded one would glitch.
+                // Confirmed in practice (logcat21.txt) as actually
+                // avoidable, not unavoidable, once the bigger drops above
+                // (dispatch-order violations, duplicate-queue items) were
+                // fixed: with those gone, this was the one thing left
+                // turning *every* tap into a glitch, even though this
+                // branch's own reasoning a few lines up already argues
+                // nothing about the decode pipeline needs resetting in the
+                // common case ("every frame this decoder has ever been fed
+                // is still exactly the sequence it expects") -- dropping
+                // the in-flight fragment here contradicted that. Now gated
+                // on the exact same vPendingBeforeClear>10 condition as
+                // the videoPump-clear just below: a genuine backlog means
+                // the reference chain for whatever gets fed next may not
+                // be trustworthy anyway, so discarding the in-flight
+                // fragment too costs nothing extra there -- but the
+                // overwhelming majority of taps have no such backlog, and
+                // for those, the fragment just keeps assembling normally,
+                // completing at its own next natural frame boundary
+                // exactly as if this resync never happened.
+                //
                 // dropNewest(), not clear() -- see PtsMatcher.dropNewest()'s
                 // own comment. Confirmed in practice as a real, compounding
                 // bug when this used a wholesale clear() instead: this
@@ -2558,9 +2693,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // over a session with heavy use -- even though real
                 // playback stayed close to correct the whole time.
                 if (vPendingBeforeClear > 10) {
+                    videoAccum.reset()
                     videoPtsMatcher.dropNewest(videoPump?.clear() ?: 0)
+                    videoStarted = false
                 }
-                videoStarted = false
                 requireKeyFrameToStart = false
                 return
             }
@@ -2636,6 +2772,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // resuming accumulation -- just without requiring it to be a key
             // frame specifically, since a good one is already in hand.
             requireKeyFrameToStart = false
+            if (controlModeActive) {
+                // Hand the just-kept tail to the pumps directly, right now,
+                // instead of leaving it in the pacer's own queue for its
+                // dispatch thread (which doesn't know or care about
+                // controlModeActive at all) to send out later on its own
+                // schedule -- that would race the direct-feed path
+                // controlModeActive routes everything else through for the
+                // rest of its duration (see controlModeActive's own field
+                // comment). This used to instead discard the tail outright
+                // and force a wait for a brand new key frame from the
+                // network -- confirmed in practice (logcat23.txt) that
+                // traded the original race (logcat22.txt, "huge video
+                // glitches on every tap") for a worse regression: a
+                // playback freeze on every single tap, since a fresh key
+                // frame can take up to a full keyframe interval to arrive.
+                // drainAndDispatchNow() dispatches items in the same
+                // ascending-pts order poll() would have, through the exact
+                // same onVideoSubmit/onAudioSubmit calls the dispatch
+                // thread itself would have made -- see its own comment for
+                // why going through those (rather than the pumps directly)
+                // matters.
+                pacer.drainAndDispatchNow()
+            }
             status("Resynced: jumped to a buffered key frame.")
         }
 
@@ -2761,6 +2920,52 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         //   session would, since the box may now be sending a different
         //   resolution.
         fun resumeVideoForSettings(mode: VideoResumeMode) {
+            // Buffer size (bufferFrames) is a purely local/global setting,
+            // never sent to the box, so it was never part of
+            // onActivityResult's own "did anything stream-affecting
+            // change" check (that's about resolution/frameRate/etc
+            // specifically) -- needs its own, independent check here,
+            // unconditionally regardless of mode/FAST-vs-PARAMS_CHANGED,
+            // run first since it doesn't depend on anything else this
+            // function does. activeFrameRate (not frameIntervalUs, a val
+            // frozen from session start) so a frame-rate change in the
+            // same Settings visit is reflected too, on a best-effort
+            // basis -- if PARAMS_CHANGED hasn't updated it yet this exact
+            // call (that update happens a few lines down), this uses
+            // whatever was active before this round-trip and
+            // self-corrects on the next one.
+            val freshLocalSettings = AppSettings.load(this)
+            if (freshLocalSettings.bufferFrames != activeBufferFrames) {
+                activeBufferFrames = freshLocalSettings.bufferFrames
+                val freshFrameIntervalUs = 1_000_000L / activeFrameRate.coerceAtLeast(1)
+                pacer.updateCushion(activeBufferFrames.coerceAtLeast(0) * freshFrameIntervalUs)
+            }
+            // "Pace video to real time" is the same kind of local-only
+            // setting, with the same gap (see activePacingEnabled's own
+            // field comment) -- but unlike a plain cushion-size change,
+            // toggling this switches submitVideoFrame/submitAudioFrame
+            // between going through this queue at all or bypassing it
+            // entirely, i.e. exactly the same situation
+            // controlModeActive's own escape hatch creates. Handled the
+            // same way on each transition: turning pacing OFF needs
+            // pacer.reset() for the same reason doResync()'s own
+            // controlModeActive branch does (anything still queued here
+            // would otherwise keep getting dispatched by this class's own
+            // dispatch thread -- which doesn't check this flag either --
+            // racing against the newly-direct-fed content); turning it
+            // back ON re-anchors fresh, since whatever offsetUs was
+            // tracking is likely stale after however long pacing was off.
+            if (freshLocalSettings.pacingEnabled != activePacingEnabled) {
+                val wasEnabled = activePacingEnabled
+                activePacingEnabled = freshLocalSettings.pacingEnabled
+                if (wasEnabled && !activePacingEnabled) {
+                    pacer.reset()
+                    videoPtsMatcher.dropNewest(pacer.lastDroppedVideoCount)
+                    audioPtsMatcher.dropNewest(pacer.lastDroppedAudioCount)
+                } else if (!wasEnabled && activePacingEnabled) {
+                    pacer.rebaseOffset()
+                }
+            }
             // Defensive: don't assume pauseVideoForSettings() already ran --
             // its usual trigger (videoTeardownRequested, from the Settings
             // button's own click listener) waits for confirmation with a
@@ -3875,7 +4080,12 @@ private class MediaPacer(
     // variance) instead of it directly perturbing playback cadence, at the
     // cost of this much fixed extra latency -- applied identically to both
     // streams, see the class doc for why that matters.
-    private val cushionUs: Long,
+    //
+    // var, not val: previously fixed for the whole session (set once from
+    // the Settings "Buffer size" value at construction, confirmed in
+    // practice to then just ignore any later change to that setting until
+    // the next full reconnect) -- see updateCushion()'s own comment.
+    private var cushionUs: Long,
     private val onBacklogExceeded: () -> Unit,
     private val onVideoSubmit: (ByteArray) -> Unit,
     private val onAudioSubmit: (ByteArray) -> Unit
@@ -3962,17 +4172,18 @@ private class MediaPacer(
     // ones already fixed). Long.MIN_VALUE so the very first item of each
     // stream is never clamped against anything.
     //
-    // @Volatile, unlike nextSeq: submit() (the demux thread) is still the
-    // only writer during ordinary operation, but the dispatch thread's own
-    // rebaseOnDrainRequested handling also resets these (same reasoning as
-    // reset()/rebaseOffset() -- a stale floor must not survive whatever
-    // re-anchor just nulled offsetUs). A submit() racing that exact reset
-    // can at worst skip clamping the one item caught mid-reset, which is
-    // harmless (nothing stale is left for it to conflict with anyway, the
-    // same situation a reset floor is supposed to produce) -- not a data
-    // race that needs full synchronization, just safe visibility.
-    @Volatile private var lastSubmittedAudioPtsUs = Long.MIN_VALUE
-    @Volatile private var lastSubmittedVideoPtsUs = Long.MIN_VALUE
+    // Only ever touched from submit() and dropToLatestKeyFrameIfBuffered()
+    // (via raiseSubmitFloor()), both demux-thread-only like nextSeq above
+    // -- a plain Long is fine, no atomics/volatility needed. Deliberately
+    // NOT also reset by rebaseOffset()/the dispatch thread's own
+    // rebaseOnDrainRequested handling -- an earlier version did reset it
+    // from both, which raced a concurrent submit() on the demux thread and
+    // reintroduced the exact same-stream swap this floor exists to prevent
+    // (confirmed in practice, logcat20.txt: still violations after
+    // dropToLatestKeyFrameIfBuffered()'s own fix). See rebaseOffset()'s
+    // own comment for the full reasoning.
+    private var lastSubmittedAudioPtsUs = Long.MIN_VALUE
+    private var lastSubmittedVideoPtsUs = Long.MIN_VALUE
 
     // Ordered by ptsUs, NOT submission order -- submission order alone
     // isn't reliable here: an audio chunk usually completes (and reaches
@@ -4129,20 +4340,26 @@ private class MediaPacer(
     // the mirror side of it) -- the pts and seq of the last item of each
     // stream actually handed to onVideoSubmit/onAudioSubmit. Verifies what's
     // fed toward each decoder is both monotonically non-decreasing by pts
-    // AND never the exact same item (same seq) twice. In principle neither
-    // can ever trip: queue.poll() physically removes an item, and nothing
-    // re-adds one that's already been dispatched
-    // (dropToLatestKeyFrameIfBuffered(), the one place a second thread --
-    // the demux thread, via doResync() -- touches this same queue
-    // concurrently, only ever recycles items it *itself* just polled back
-    // out of the still-undispatched queue, never one already handed off
-    // here), so consecutive same-stream dispatches must come out
-    // already-ordered and already-unique. This exists specifically to catch
-    // either failing directly, by measurement, rather than trusting that
-    // reasoning -- which already proved wrong twice before for the
-    // ordering half specifically (the anchor-poisoning bugs this same class
-    // had), and was never actually verified at all for the "never the same
-    // item twice" half until now.
+    // AND never the exact same item (same seq) twice.
+    //
+    // The ordering half has genuinely tripped, confirmed in practice three
+    // separate times, each a different root cause, all now fixed: the slow
+    // corrector's own per-tick step inverting two same-stream items'
+    // relative pts (logcat17.txt, fixed by submit()'s own monotonic floor,
+    // see lastSubmittedAudioPtsUs/lastSubmittedVideoPtsUs); dropToLatest-
+    // KeyFrameIfBuffered() re-queuing older items without ever informing
+    // that floor about them, letting a fresh submission land behind one of
+    // them despite passing its own floor check (logcat19.txt, fixed by
+    // raiseSubmitFloor()); and a race between submit() (demux thread) and
+    // that same floor being reset from two other threads -- rebaseOffset()
+    // (the UI thread's one-shot timer) and the dispatch thread's own
+    // deferred rebase -- erasing a concurrent update before a later
+    // submission's floor check ran (logcat20.txt, fixed by no longer
+    // resetting the floor from either of those). So whether this can trip
+    // kept needing actual measurement to answer correctly, not reasoning
+    // about the queue's own contract -- this check is what caught all
+    // three. The same-item-twice half, by contrast, has never actually
+    // fired in any capture seen so far.
     //
     // Deliberately only a *decrease* in pts (strict <), not merely a tie
     // (<=, an earlier version of this check): an exact pts tie between two
@@ -4327,9 +4544,15 @@ private class MediaPacer(
                     if (fastDrain) fastDrain = false
                     if (rebaseOnDrainRequested) {
                         offsetUs = null
-                        // See reset()/rebaseOffset()'s own identical pair.
-                        lastSubmittedAudioPtsUs = Long.MIN_VALUE
-                        lastSubmittedVideoPtsUs = Long.MIN_VALUE
+                        // Deliberately does NOT also reset the submit
+                        // floors here -- see rebaseOffset()'s own comment
+                        // for the race this would reintroduce: this check
+                        // (and the reset just above) run on the dispatch
+                        // thread, while submit() (the demux thread) can be
+                        // concurrently adding a new item right as this
+                        // fires -- queue.isEmpty() being true the instant
+                        // this was checked doesn't mean it still is by the
+                        // time a floor reset here would run.
                         rebaseOnDrainRequested = false
                     }
                 }
@@ -4571,7 +4794,13 @@ private class MediaPacer(
         // offsetUs is about to be re-anchored from scratch by whatever
         // submits next (fresh, small box-time-relative values) -- these
         // floors, from before this reset, would otherwise clamp every
-        // later item up to a now-meaningless, much larger stale pts.
+        // later item up to a now-meaningless, much larger stale pts. Safe
+        // to do unconditionally here, unlike rebaseOffset()/the dispatch
+        // thread's own deferred rebase (see lastSubmittedAudioPtsUs's own
+        // field comment for why those don't do this): every caller of
+        // reset() (restartVideoForFormatChange(), pauseVideoForSettings())
+        // runs on the demux thread, the same single thread submit() does,
+        // so there's no concurrent writer this could race.
         lastSubmittedAudioPtsUs = Long.MIN_VALUE
         lastSubmittedVideoPtsUs = Long.MIN_VALUE
         // No longer zeroes audioScheduleCorrectionUs here (used to, on the
@@ -4618,13 +4847,44 @@ private class MediaPacer(
      */
     fun rebaseOffset() {
         offsetUs = null
-        // See reset()'s own identical pair of assignments -- the point of
-        // nulling offsetUs is to let the next submitted item re-anchor
-        // freely; a stale floor from before this call could otherwise
-        // clamp that fresh anchor right back up to the bias this exists to
-        // remove.
-        lastSubmittedAudioPtsUs = Long.MIN_VALUE
-        lastSubmittedVideoPtsUs = Long.MIN_VALUE
+        // Deliberately does NOT also reset lastSubmittedAudioPtsUs/
+        // lastSubmittedVideoPtsUs here, unlike reset() -- an earlier
+        // version did, which introduced a real race confirmed in practice
+        // (logcat20.txt): this function is called from the UI thread (the
+        // one-shot early-session timer) as well as the demux thread
+        // (restartAudioCodec()), so resetting the floor here can race a
+        // concurrent submit() call on the demux thread. If submit() reads
+        // the still-live floor, clamps its item above it, and updates the
+        // floor to that clamped value -- then this function's own reset
+        // runs right after and wipes that update back to MIN_VALUE -- a
+        // *later* submit() can then pass its own (now meaninglessly low)
+        // floor check and land behind the earlier item still sitting in
+        // the queue, which is exactly the swap this floor exists to
+        // prevent. Leaving the floor untouched here means at worst the
+        // next item or two gets clamped up to a now-stale pre-rebase
+        // value -- a small, bounded, self-correcting latency blip, not a
+        // reordering bug, and a clearly better trade than reintroducing
+        // the race. reset() doesn't have this problem (queue.clear() and
+        // its own floor reset there are provably demux-thread-only, the
+        // same thread as submit(), so no concurrent writer can race it).
+    }
+
+    /**
+     * Applies a new "Buffer size" setting live, without needing a full
+     * reconnect. Confirmed in practice that this never happened on its
+     * own: cushionUs used to be a plain constructor val, read fresh only
+     * inside submit() -- the one caller, PlayerActivity's own
+     * resumeVideoForSettings() (the Settings-closes-and-returns path),
+     * runs on the same demux thread submit() does, so no synchronization
+     * is needed here either. Deliberately doesn't touch anything else
+     * (the queue, offsetUs, the submit floor) -- a buffer-size change on
+     * its own doesn't invalidate any of that the way a format
+     * restart/resolution change does; existing queued items just keep
+     * using whatever cushion was in effect when they were submitted,
+     * and only later ones see the new value.
+     */
+    fun updateCushion(newCushionUs: Long) {
+        cushionUs = newCushionUs.coerceAtLeast(0)
     }
 
     /**
@@ -4730,6 +4990,28 @@ private class MediaPacer(
      * (and a no-op) when pacing is off, since items go straight to their
      * decoders in that mode and never accumulate here to begin with.
      */
+    // Raises the submit()-time floor (see lastSubmittedAudioPtsUs/
+    // lastSubmittedVideoPtsUs's own comment) to at least this item's own
+    // pts, without touching the item -- for an item re-entering the queue
+    // through some path *other* than submit() itself (currently only
+    // dropToLatestKeyFrameIfBuffered(), just below). Confirmed in practice
+    // (logcat19.txt) as a real, remaining gap after submit()'s own floor
+    // enforcement: that only keeps each stream's own successive submit()
+    // calls in order, but has no way to know about an older item this
+    // function just put back into the queue outside of submit() -- a
+    // freshly-submitted item could pass its own (correctly-enforced)
+    // floor check and still land, validly by that check, behind one of
+    // these older re-queued items, reported as every single tap causing
+    // a video glitch (the "skip to keyframe" branch below is exactly
+    // doResync()'s tap-triggered path).
+    private fun raiseSubmitFloor(item: QueuedItem) {
+        if (item.isVideo) {
+            if (item.ptsUs > lastSubmittedVideoPtsUs) lastSubmittedVideoPtsUs = item.ptsUs
+        } else {
+            if (item.ptsUs > lastSubmittedAudioPtsUs) lastSubmittedAudioPtsUs = item.ptsUs
+        }
+    }
+
     fun dropToLatestKeyFrameIfBuffered(): Boolean {
         // poll() always returns the smallest ptsUs first (see queue's own
         // comment), so drained comes out in ascending pts order regardless
@@ -4746,12 +5028,18 @@ private class MediaPacer(
         if (keyIdx < 0) {
             // Nothing to jump to -- put everything back exactly as it was.
             // This must be a true no-op on the queue, not a silent discard.
-            for (f in drained) queue.add(f)
+            for (f in drained) {
+                queue.add(f)
+                raiseSubmitFloor(f)
+            }
             lastDroppedVideoCount = 0
             lastDroppedAudioCount = 0
             return false
         }
-        for (i in keyIdx until drained.size) queue.add(drained[i])
+        for (i in keyIdx until drained.size) {
+            queue.add(drained[i])
+            raiseSubmitFloor(drained[i])
+        }
         // What's actually being discarded here is drained[0 until keyIdx] --
         // the caller (doResync()) needs these exact counts, split by
         // stream, to keep PlayerActivity's own videoPtsMatcher/
@@ -4764,6 +5052,40 @@ private class MediaPacer(
         lastDroppedVideoCount = (0 until keyIdx).count { drained[it].isVideo }
         lastDroppedAudioCount = keyIdx - lastDroppedVideoCount
         return true
+    }
+
+    /**
+     * Drains everything currently queued, in the exact order poll() would
+     * have dispatched it (the queue's own (ptsUs, seq) ordering -- see its
+     * own comment), and hands each item to onVideoSubmit/onAudioSubmit
+     * *right now* instead of waiting on this pacer's own dispatch thread --
+     * the exact same per-item call the dispatch thread itself would have
+     * made (see its own call site), so this gets the same audio
+     * backlog-capping (onAudioSubmit's own dropOldestIfExceeding() call)
+     * that every ordinary dispatched item gets. Used by doResync() right
+     * after dropToLatestKeyFrameIfBuffered() (or when nothing was even
+     * buffered to jump to) while controlModeActive: that bypass only
+     * applies to frames arriving *after* a tap, so whatever was still
+     * sitting here from before needs to be handed off this way too, or the
+     * dispatch thread would otherwise still send it out on its own
+     * schedule, racing the direct-feed path control mode uses for
+     * everything else (see controlModeActive's own field comment,
+     * logcat22.txt / logcat23.txt).
+     *
+     * An earlier version of this handed items straight to videoPump/
+     * audioPump itself (bypassing onVideoSubmit/onAudioSubmit, and so
+     * bypassing the audio cap too) -- confirmed in practice (logcat24.txt)
+     * as a real regression: a tap draining a multi-second buffer cushion's
+     * worth of accumulated audio straight into the pump in one go, with
+     * nothing capping it, reliably wedged the audio decoder (the "pump
+     * stuck at N pending" watchdog firing repeatedly) and threw off a/v
+     * convergence for a while after each one.
+     */
+    fun drainAndDispatchNow() {
+        while (true) {
+            val f = queue.poll() ?: break
+            if (f.isVideo) onVideoSubmit(f.data) else onAudioSubmit(f.data)
+        }
     }
 
     // See dropToLatestKeyFrameIfBuffered()'s own comment just above.

@@ -1106,12 +1106,15 @@ class SlingboxClient(
             // leaves every later read exactly as misaligned as before,
             // since nothing about that recovers real alignment. Escalating
             // to SoloResult.Restart here -- same as the explicit marker
-            // case -- lets the caller close and reopen the stream
-            // connection instead: openStream() re-finds a genuine boundary
-            // by searching for the ASF Data Object GUID, the same way it
-            // does on first connect, rather than this function guessing at
-            // one with no idea what the in-band message's own true framing
-            // even is.
+            // case -- hands this back to readAndDemuxPacket, which now
+            // tries resyncToNextAsfBoundary() first (search forward on
+            // this same socket for the box's own next ASF header) rather
+            // than this function guessing at one with no idea what the
+            // in-band message's own true framing even is; only if that
+            // search comes up empty does it fall back to closing and
+            // reopening the stream so openStream() re-finds a boundary
+            // the same way it does on first connect. See
+            // readAndDemuxPacket's own comment for the full picture.
             if (length < 0 || off + length > msg.size) {
                 android.util.Log.w(
                     "SlingboxSolo",
