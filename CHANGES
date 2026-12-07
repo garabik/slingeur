@@ -1,4 +1,7 @@
-
+2026-12-07: version 1.2
+    - finally working A/V sync
+    - fast reconnect when video parameters change
+    - many small improvements
 2026-11-18: version 1.1
     - improve A/V sync, but there are still issues
     - small UI tweaks

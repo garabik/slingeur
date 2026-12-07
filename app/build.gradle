@@ -11,8 +11,8 @@ android {
         applicationId "app.retro.slingeur"
         minSdk 21
         targetSdk 34
-        versionCode 3
-        versionName "1.1"
+        versionCode 4
+        versionName "1.2"
         // Evaluated when Gradle configures the build, i.e. once per actual
         // build invocation -- shown in Settings (see SettingsActivity) so a
         // installed APK's build can be told apart from another without
