@@ -53,21 +53,44 @@
         android:contentDescription="No video signal"
         android:visibility="gone" />
 
-    <!-- Brief feedback flash for a sent IR command, independent of the
-         debugOverlay/irGrid show-on-tap controls: it should still flash
-         even while they're hidden, since it's immediate confirmation that a
-         press actually sent something. See sendIr(). -->
-    <TextView
-        android:id="@+id/irFlashView"
+    <!-- Top-left corner: the steady control-mode indicator (left) and the
+         brief per-command IR flash (right), side by side so the indicator
+         doesn't get pushed around by the flash appearing/disappearing;
+         see controlModeIndicatorView and irFlashView below, independent of
+         the debugOverlay/irGrid show-on-tap controls: both should still
+         show even while those are hidden. -->
+    <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
         android:layout_margin="12dp"
-        android:textColor="#FF3B30"
-        android:textStyle="bold"
-        android:textSize="24sp"
-        android:visibility="gone"
-        android:text="" />
+        android:orientation="horizontal">
+
+        <!-- Steady (not flashing) for as long as controlModeActive is true;
+             see enterOrExtendControlMode()/controlModeExpireRunnable in
+             PlayerActivity. A separate view from irFlashView rather than
+             prepended to its own text: irFlashView's own visibility toggles
+             GONE between individual IR sends, but this should stay visible
+             for the whole control-mode window regardless. -->
+        <TextView
+            android:id="@+id/controlModeIndicatorView"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="24sp"
+            android:visibility="gone"
+            android:text="📱" />
+
+        <!-- Brief feedback flash for a sent IR command. See sendIr(). -->
+        <TextView
+            android:id="@+id/irFlashView"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textColor="#FF3B30"
+            android:textStyle="bold"
+            android:textSize="24sp"
+            android:visibility="gone"
+            android:text="" />
+    </LinearLayout>
 
     <!-- Pinned to the very top, above where the remote (vertically centered,
          see irGrid below) can ever reach now that it's been shrunk; just
@@ -163,7 +186,7 @@
                 android:layout_marginEnd="16dp" android:columnCount="3" android:rowCount="4">
 
                 <Button style="@style/IrButtonRed" android:layout_row="0" android:layout_column="0"
-                    android:tag="1" android:text="PWR" android:textColor="#FF5555" android:textSize="13sp" />
+                    android:tag="1" android:text="⏻" android:textColor="#FF5555" android:textSize="22sp" />
                 <Space android:layout_width="56dp" android:layout_height="56dp" android:layout_row="0" android:layout_column="1" />
                 <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2"
                     android:tag="8" android:text="MUTE" android:textSize="12sp" />

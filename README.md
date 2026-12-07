@@ -73,7 +73,7 @@ platform SDK, nothing extra to fetch. Built APK ends up at
      brightness.
    - Swipe (up/down or right/left) to change channel up/down.
    - Pinch to zoom (up to 4×); drag to pan while zoomed.
-4. **Settings** (gear icon on the remote, or `Tab`/`Menu` on a keyboard):
+4. **Settings** (gear icon on the remote, or `Tab`/`w`/long-press `Menu` on a keyboard):
    resolution/bitrate/etc. for the current box, plus shared player
    preferences (aspect ratio, decoder, pacing, fullscreen, clock, debug
    line). Back cancels without saving.
@@ -88,21 +88,22 @@ less usability. Slinger custom remotes are not supported.
 
 * 0–9:    Number keys
 * Enter / Space / D-pad center:   OK
-* Arrow keys: Left/Right/Up/Down (pan the picture while zoomed in)
+* Arrow keys: Left/Right/Up/Down (D-pad navigation on the remote; pans the
+  picture instead while zoomed in)
 * Page Up / Down: Page Up/Down
 * m / M (shift):  Menu / Mute (remote)
 * g / G (shift):  Guide / Green button (vmod)
 * s:    Sat 
 * f:    Favourite group
-* i;    Info
+* i:    Info
 * x:    Exit
 * p:    Power
 * R / Y / B / G (uppercase, with a shift): coloured buttons (find/txt/audio/vmod)
 * Dedicated colour keys:    the same coloured buttons as above
 * Channel Up / Channel Down: channel up/down (same as the on-screen channel buttons)
 * Media keys (Play / Pause / Play-Pause / Stop / Rewind / FF / Record: Media control
-* Tab:   Open Settings
-* long-press Menu: Open Settings
+* Tab / w:   Open Settings
+* long-press Menu / Settings key: Open Settings
 * Menu:  Menu
 * Zoom key / z: Cycle zoom: 2× → 3× → 4× → off
 * c:    Toggle onscreen remote (same as tapping the video)
@@ -111,12 +112,12 @@ less usability. Slinger custom remotes are not supported.
 * teletext key:     the same as long-press c
 * a / Captions: Cycle aspect ratio (16:9, 4:3, zoom 4/3, fit screen)
 
-For limited physical remotes (such as commonly used with Android TV), you can
+For limited physical remotes (such as those commonly used with Android TV), you can
 long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
 remote up, and then use the D-pad keys and OK to navigate virtual remote
 buttons. However, long-pressing the OK will also fire an extra OK remote event
 (and long-pressing the Menu key will fire an extra Menu remote control event),
-but it is still better than not being able to use the remote.
+but it is still better than not being able to use the remote at all.
 
 Unmapped keys (volume, back, etc.) pass through to normal Android handling.
 Held keys don't flood the box with repeated IR sends, except panning, which

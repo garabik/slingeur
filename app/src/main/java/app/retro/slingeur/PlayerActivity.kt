@@ -94,6 +94,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var reloginButton: Button
     private lateinit var quitButton: Button
     private lateinit var irFlashView: TextView
+    private lateinit var controlModeIndicatorView: TextView
     private lateinit var clockView: TextView
     private lateinit var brightnessFeedbackView: TextView
     private var irFlashHideRunnable: Runnable? = null
@@ -695,6 +696,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // expire mid-sequence.
     private val controlModeExpireRunnable = Runnable {
         controlModeActive = false
+        controlModeIndicatorView.visibility = android.view.View.GONE
         // See MediaPacer.startCushionRamp()'s own comment: control mode
         // bypassed the pacer entirely while active, so the very next item
         // it submits now would otherwise face a fresh, full cushionUs wait
@@ -794,6 +796,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         reloginButton = findViewById(R.id.reloginButton)
         quitButton = findViewById(R.id.quitButton)
         irFlashView = findViewById(R.id.irFlashView)
+        controlModeIndicatorView = findViewById(R.id.controlModeIndicatorView)
         clockView = findViewById(R.id.clockView)
         brightnessFeedbackView = findViewById(R.id.brightnessFeedbackView)
         irGrid = findViewById(R.id.irGrid)
@@ -1007,7 +1010,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // Tab opens this app's own Settings directly -- a keyboard-only
             // convenience key with no IR meaning of its own, unlike Menu
             // below (which does have a real box IR code).
-            if (keyCode == KeyEvent.KEYCODE_TAB) {
+            if (keyCode == KeyEvent.KEYCODE_TAB || keyCode == KeyEvent.KEYCODE_W) {
                 settingsButton.performClick()
                 return true
             }
@@ -1567,6 +1570,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // next if none is buffered -- see doResync()'s own "draining" branch).
     private fun enterOrExtendControlMode() {
         controlModeActive = true
+        controlModeIndicatorView.visibility = android.view.View.VISIBLE
         resyncRequested = true
         uiHandler.removeCallbacks(controlModeExpireRunnable)
         uiHandler.postDelayed(controlModeExpireRunnable, CONTROL_MODE_DURATION_MS)
@@ -2154,6 +2158,74 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         setupAudioCodec(aRate, aChannels)
         audioCodec!!.start()
 
+        // Named (not an inline lambda at the MediaPacer construction site
+        // below) so submitAudioFrame's own direct-feed path (controlModeActive
+        // / pacing off -- see its own comment) can call the exact same
+        // cap-and-trim logic MediaPacer's dispatch thread uses for every
+        // ordinary paced item, instead of handing audioPump raw frames with
+        // no cap at all. Confirmed in practice (logcat26.txt) as a real gap:
+        // a tap's resync burst-drains the pacer's backlog through this same
+        // function (see MediaPacer.drainAndDispatchNow()), correctly capped
+        // as it went -- but a few more chunks that arrived live in the
+        // following moments, while controlModeActive was still routing
+        // straight to audioPump?.submit() with no cap at all, slipped in
+        // uncapped on top, landing pendingCount a little above the cap
+        // instead of pinned at it.
+        fun submitAudioToCodec(bytes: ByteArray) {
+            val pump = audioPump
+            pump?.submit(PendingFrame(bytes))
+            // See CodecInputPump.dropOldestIfExceeding()'s own comment
+            // for why this exists only for audio, not video. Chunk
+            // count is only an estimate -- AAC-LC's standard 1024-
+            // sample frame size, divided into this session's own
+            // sample rate -- but a real AAC frame size can vary and
+            // this is a safety valve against a multi-second
+            // measurement spiral, not a timing-critical figure, so
+            // "roughly AUDIO_PENDING_DROP_TARGET_SEC" is close enough.
+            val rate = audioSampleRateForTimestamp
+            val cap = if (rate > 0) {
+                // coerceAtLeast floor is AUDIO_PUMP_STUCK_THRESHOLD-based,
+                // not a small fixed number -- found via a comment audit,
+                // then confirmed as a real bug, not just stale prose:
+                // dropOldestIfExceeding(cap) runs on every single audio
+                // submission regardless of decoder health, trimming
+                // pendingCount back down to at most `cap` every time --
+                // so pendingCount can *never* exceed cap by any real
+                // margin. At AUDIO_PENDING_DROP_TARGET_SEC=0.5, 32kHz
+                // (a real sample rate seen in practice) computes cap=15,
+                // *below* AUDIO_PUMP_STUCK_THRESHOLD's 20 -- meaning that
+                // watchdog became unreachable at that rate the moment
+                // this cap was lowered: a genuinely wedged decoder would
+                // just have its backlog continuously trimmed (silently
+                // losing audio) forever, never once seen sitting above
+                // 20 long enough to trigger restartAudioCodec(). Margin
+                // of +5 keeps the two mechanisms clearly separated the
+                // way AUDIO_PUMP_STUCK_THRESHOLD's own comment describes,
+                // at the cost of this specific safety valve engaging a
+                // little later than a pure 0.5s computation would at low
+                // sample rates -- a materially better trade than the
+                // watchdog going silently unreachable.
+                (AUDIO_PENDING_DROP_TARGET_SEC * rate / 1024.0).toInt()
+                    .coerceAtLeast(AUDIO_PUMP_STUCK_THRESHOLD + 5)
+            } else {
+                80
+            }
+            val dropped = pump?.dropOldestIfExceeding(cap) ?: 0
+            // Keeps audioPtsMatcher in step with what dropOldestIfExceeding()
+            // just discarded -- same pairing doResync() already relies on
+            // elsewhere (see PtsMatcher.dropOldest()'s own comment): this
+            // pump's own oldest entries are exactly audioPtsMatcher's
+            // oldest entries too, both built from submission order.
+            if (dropped > 0) {
+                audioPtsMatcher.dropOldest(dropped)
+                // Was silent before -- see AUDIO_PENDING_DROP_TARGET_SEC's
+                // own comment for why this needed to actually start
+                // firing; logging it now so it's visible whether/how
+                // often it does.
+                android.util.Log.d("SlingboxPlayer", "[audio] dropped $dropped oldest pending chunk(s), cap=$cap")
+            }
+        }
+
         val frameIntervalUs = 1_000_000L / s.frameRate.coerceAtLeast(1)
         // Both audio and video pace through this one shared queue, against
         // the box's own real timestamps and one shared wall-clock anchor --
@@ -2177,60 +2249,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             if (System.currentTimeMillis() - lastResyncAtMs > 3000) resyncRequested = true
         },
             onVideoSubmit = { bytes -> videoPump?.submit(PendingFrame(bytes)) },
-            onAudioSubmit = { bytes ->
-                val pump = audioPump
-                pump?.submit(PendingFrame(bytes))
-                // See CodecInputPump.dropOldestIfExceeding()'s own comment
-                // for why this exists only for audio, not video. Chunk
-                // count is only an estimate -- AAC-LC's standard 1024-
-                // sample frame size, divided into this session's own
-                // sample rate -- but a real AAC frame size can vary and
-                // this is a safety valve against a multi-second
-                // measurement spiral, not a timing-critical figure, so
-                // "roughly AUDIO_PENDING_DROP_TARGET_SEC" is close enough.
-                val rate = audioSampleRateForTimestamp
-                val cap = if (rate > 0) {
-                    // coerceAtLeast floor is AUDIO_PUMP_STUCK_THRESHOLD-based,
-                    // not a small fixed number -- found via a comment audit,
-                    // then confirmed as a real bug, not just stale prose:
-                    // dropOldestIfExceeding(cap) runs on every single audio
-                    // submission regardless of decoder health, trimming
-                    // pendingCount back down to at most `cap` every time --
-                    // so pendingCount can *never* exceed cap by any real
-                    // margin. At AUDIO_PENDING_DROP_TARGET_SEC=0.5, 32kHz
-                    // (a real sample rate seen in practice) computes cap=15,
-                    // *below* AUDIO_PUMP_STUCK_THRESHOLD's 20 -- meaning that
-                    // watchdog became unreachable at that rate the moment
-                    // this cap was lowered: a genuinely wedged decoder would
-                    // just have its backlog continuously trimmed (silently
-                    // losing audio) forever, never once seen sitting above
-                    // 20 long enough to trigger restartAudioCodec(). Margin
-                    // of +5 keeps the two mechanisms clearly separated the
-                    // way AUDIO_PUMP_STUCK_THRESHOLD's own comment describes,
-                    // at the cost of this specific safety valve engaging a
-                    // little later than a pure 0.5s computation would at low
-                    // sample rates -- a materially better trade than the
-                    // watchdog going silently unreachable.
-                    (AUDIO_PENDING_DROP_TARGET_SEC * rate / 1024.0).toInt()
-                        .coerceAtLeast(AUDIO_PUMP_STUCK_THRESHOLD + 5)
-                } else {
-                    80
-                }
-                val dropped = pump?.dropOldestIfExceeding(cap) ?: 0
-                // Keeps audioPtsMatcher in step with what dropOldestIfExceeding()
-                // just discarded -- same pairing doResync() already relies on
-                // elsewhere (see PtsMatcher.dropOldest()'s own comment): this
-                // pump's own oldest entries are exactly audioPtsMatcher's
-                // oldest entries too, both built from submission order.
-                if (dropped > 0) {
-                    audioPtsMatcher.dropOldest(dropped)
-                    // Was silent before -- see AUDIO_PENDING_DROP_TARGET_SEC's
-                    // own comment for why this needed to actually start
-                    // firing; logging it now so it's visible whether/how
-                    // often it does.
-                    android.util.Log.d("SlingboxPlayer", "[audio] dropped $dropped oldest pending chunk(s), cap=$cap")
-                }
-            }
+            onAudioSubmit = { bytes -> submitAudioToCodec(bytes) }
         )
         mediaPacer = pacer
 
@@ -2394,7 +2413,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             if (activePacingEnabled && !controlModeActive) {
                 pacer.submitAudio(bytes, boxTimeMs)
             } else {
-                audioPump?.submit(PendingFrame(bytes))
+                // Same cap-and-trim submitAudioToCodec() applies for every
+                // ordinary paced item (via onAudioSubmit) -- see its own
+                // comment for why this direct-feed path needs it too, not
+                // just a raw audioPump?.submit().
+                submitAudioToCodec(bytes)
             }
         }
 
@@ -2583,21 +2606,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // comment for why the timing matters when it's paired with
                 // fastDrainBuffer() like this).
                 //
-                // Not used at all, though, while controlModeActive: that
-                // only speeds up the pacer's own dispatch thread, which
-                // would still be the one actually sending this backlog to
-                // the pumps -- concurrently with whatever's now being fed
-                // directly into those same pumps by the bypass path
-                // (submitVideoFrame/submitAudioFrame) for the rest of
-                // control mode's duration. Same race as the key-frame-jump
-                // case just above, so the same remedy applies: drain
-                // straight to the pumps here and now instead.
-                if (controlModeActive) {
-                    pacer.drainAndDispatchNow()
-                } else {
-                    pacer.fastDrainBuffer()
-                    pacer.rebaseOffsetOnceDrained()
-                }
+                // Deferred to just below the vPendingBeforeClear check now
+                // (see its own comment for why), not run here immediately --
+                // this used to run first, which while controlModeActive (see
+                // the branch below) meant pendingCount was then measured
+                // *after* this had already dumped the pacer's whole backlog
+                // into videoPump -- a burst this resync itself just caused,
+                // not a pre-existing bottleneck, but indistinguishable from
+                // one by that check, which then "cleared" it right back out
+                // again. Confirmed in practice (logcat25.txt) as a real
+                // decode-corruption source: whatever just got fed in was
+                // mid-GOP, so wiping it out broke the reference chain for
+                // the next delta frame the same way the comment just below
+                // already warns dropping anything here normally would.
                 // A decode-side bottleneck (see debugTick's own
                 // avOffsetSec-driven trigger) backs up *here* -- in
                 // videoPump's own pending-frame queue, not in the pacer's
@@ -2696,6 +2717,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     videoAccum.reset()
                     videoPtsMatcher.dropNewest(videoPump?.clear() ?: 0)
                     videoStarted = false
+                }
+                // Only now, with any genuine pre-existing bottleneck already
+                // measured and cleared above, is it safe to actually deliver
+                // this resync's own catch-up batch -- see this block's own
+                // comment further up for why the order matters.
+                if (controlModeActive) {
+                    pacer.drainAndDispatchNow()
+                } else {
+                    pacer.fastDrainBuffer()
+                    pacer.rebaseOffsetOnceDrained()
                 }
                 requireKeyFrameToStart = false
                 return
