@@ -97,6 +97,8 @@ less usability. Slinger custom remotes are not supported.
 * f:    Favourite group
 * i:    Info
 * x:    Exit
+* Del (either KEYCODE_DEL or KEYCODE_FORWARD_DEL, depending on the keyboard/remote):    Exit (same as x)
+* l:    Last (this box's own "back")
 * p:    Power
 * R / Y / B / G (uppercase, with a shift): coloured buttons (find/txt/audio/vmod)
 * Dedicated colour keys:    the same coloured buttons as above
@@ -106,6 +108,7 @@ less usability. Slinger custom remotes are not supported.
 * long-press Menu / Settings key: Open Settings
 * Menu:  Menu
 * Zoom key / z: Cycle zoom: 2× → 3× → 4× → off
+* Zoom out key: Cycle zoom in reverse: 4× → 3× → 2× → off
 * c:    Toggle onscreen remote (same as tapping the video)
 * long-press c:  Toggle onscreen remote, make it navigable
 * long-press OK:    the same as long-press c

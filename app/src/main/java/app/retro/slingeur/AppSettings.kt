@@ -41,11 +41,24 @@ object SlingboxType {
     const val KEY_SLINGER_SERVER = "slinger_server"
     fun isSlingerServer(key: String): Boolean = key == KEY_SLINGER_SERVER
 
+    // Not a real Slingbox either, and not even a network connection: plays a
+    // previously-captured .asf file straight off local storage/SAF (see
+    // SlingboxListActivity's own "Choose file..." button and SlingboxProfile.
+    // localFileUri). Treated as a plain, unencrypted ASF stream the same way
+    // a Slinger server's re-emitted one is (isSolo=false) -- see
+    // SlingboxClient.openLocalFileStream -- with no control channel at all
+    // (no login, no keepalive, no IR), same reasoning as the Slinger-server
+    // case above. A convenience for testing the player/decode pipeline
+    // against a known-good capture without needing a reachable box at all.
+    const val KEY_LOCAL_FILE = "local_file"
+    fun isLocalFile(key: String): Boolean = key == KEY_LOCAL_FILE
+
     val OPTIONS = listOf(
         Option("solo_pro_prohd", "Solo/Pro/ProHD", true),
         Option("350_500_m1_m2", "350/500/M1/M2 (untested)", false),
         Option("240", "240 (untested)", false),
-        Option(KEY_SLINGER_SERVER, "Slinger server", false)
+        Option(KEY_SLINGER_SERVER, "Slinger server", false),
+        Option(KEY_LOCAL_FILE, "Play a local file", false)
     )
 
     fun isSolo(key: String): Boolean = OPTIONS.firstOrNull { it.key == key }?.isSolo ?: true
@@ -119,7 +132,12 @@ data class SlingboxProfile(
     val videoBandwidth: Int,
     val videoSmoothness: Int,
     val iframeRate: Int,
-    val audioBitRate: Int
+    val audioBitRate: Int,
+    // Content URI (persisted-permission SAF pick, see SlingboxListActivity's
+    // file-picker button) of the local .asf file to play, only meaningful
+    // when slingboxType is SlingboxType.KEY_LOCAL_FILE -- see PlayerActivity's
+    // own isLocalFile branch in runSession(). Null for every other type.
+    val localFileUri: String? = null
 )
 
 /**
@@ -179,6 +197,8 @@ object AppSettings {
         val iframeRate: Int,
         val audioBitRate: Int,
         val slingboxType: String,
+        // See SlingboxProfile's own field comment.
+        val localFileUri: String?,
         val aspectRatio: String,
         val videoDecoder: String,
         val pacingEnabled: Boolean,
@@ -229,6 +249,7 @@ object AppSettings {
             iframeRate = box?.iframeRate ?: 15,
             audioBitRate = box?.audioBitRate ?: 64,
             slingboxType = box?.slingboxType ?: "solo_pro_prohd",
+            localFileUri = box?.localFileUri,
             aspectRatio = p.getString(KEY_ASPECT_RATIO, "16:9") ?: "16:9",
             videoDecoder = p.getString(KEY_VIDEO_DECODER, "auto") ?: "auto",
             pacingEnabled = p.getBoolean(KEY_PACING_ENABLED, true),
@@ -295,7 +316,8 @@ object AppSettings {
                         videoBandwidth = o.optInt("videoBandwidth", 500),
                         videoSmoothness = o.optInt("videoSmoothness", 0),
                         iframeRate = o.optInt("iframeRate", 15),
-                        audioBitRate = o.optInt("audioBitRate", 64)
+                        audioBitRate = o.optInt("audioBitRate", 64),
+                        localFileUri = o.optString("localFileUri", "").ifEmpty { null }
                     )
                 )
             }
@@ -344,6 +366,7 @@ object AppSettings {
             o.put("videoSmoothness", b.videoSmoothness)
             o.put("iframeRate", b.iframeRate)
             o.put("audioBitRate", b.audioBitRate)
+            o.put("localFileUri", b.localFileUri ?: "")
             arr.put(o)
         }
         prefs(context).edit().putString(KEY_BOXES_JSON, arr.toString()).apply()

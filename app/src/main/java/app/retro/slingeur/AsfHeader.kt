@@ -11,12 +11,22 @@ import java.util.UUID
  *
  * Ground-truthed against a real capture from a Slingbox ProHD (see conversation
  * notes): all the GUIDs here are the standard, un-tampered ASF ones -- nothing
- * about this header is Slingbox-proprietary. The one genuine gotcha: the audio
- * WAVEFORMATEX's trailing "extra data" (cbSize bytes) is NOT a usable
- * AudioSpecificConfig -- feeding it to a decoder produces "audio object type 0"
- * (invalid). The real sample rate/channel count fields ARE correct, though, so
- * [AacConfig.buildAacLcAsc] synthesizes a standard ASC from those instead of
- * trusting the box's own extra-data bytes.
+ * about this header is Slingbox-proprietary. The audio WAVEFORMATEX's trailing
+ * "extra data" (cbSize bytes) was once assumed outright unusable here ("not a
+ * usable AudioSpecificConfig") -- re-examined byte-for-byte later (a captured
+ * ProHD-family .asf) and it's actually fine: the first 2 of its cbSize bytes
+ * are a perfectly valid, standard ASC, bit-for-bit identical to what
+ * [AacConfig.buildAacLcAsc] independently computes from the sample rate/
+ * channel count fields -- it's only trailing zero padding *after* those 2
+ * bytes that's meaningless, not the ASC itself. (A Slingbox 500's own header
+ * doesn't even have this: cbSize=0 there, genuinely nothing to use.) Likely
+ * explanation for the original "produces audio object type 0" failure: csd-0
+ * was probably set to the whole cbSize-length blob rather than just its
+ * first 2 bytes, and at least one real decoder choked on the trailing
+ * padding. [AacConfig.buildAacLcAsc] still synthesizes its own ASC rather
+ * than reading the box's, since that sidesteps needing to even know which
+ * family's header convention applies -- it just happens to agree with a
+ * ProHD's own value when that's present.
  */
 object AsfHeader {
 
@@ -163,5 +173,39 @@ object AacConfig {
         val chanConfig = if (channels in 1..7) channels else 2
         val bits = (objectType shl 11) or (freqIdx shl 7) or (chanConfig shl 3)
         return byteArrayOf(((bits shr 8) and 0xFF).toByte(), (bits and 0xFF).toByte())
+    }
+
+    /**
+     * Strips a leading ADTS header from one already-reassembled audio
+     * access unit, if present -- a no-op (returns [frame] unchanged) when
+     * it isn't, so this is safe to call unconditionally rather than only
+     * for box families suspected of needing it.
+     *
+     * A Solo/ProHD box sends bare/raw AAC-LC frames (the whole reason
+     * [buildAacLcAsc] exists -- see this file's own class doc), and this
+     * player's decoder is configured accordingly, with csd-0 set to a
+     * synthesized bare-frame ASC. The "standard ASF" family this player
+     * also demuxes the same way (350/500/M1/M2, a Slinger server relaying
+     * one of those, and a local-file capture of either) was confirmed,
+     * against a direct curl capture of slingbox_server.py's own wire bytes
+     * talking to a real Slingbox 500, to NOT match that assumption: every
+     * audio frame already carries its own 7-(or 9-, with CRC) byte ADTS
+     * header. Feeding that straight into a decoder configured for bare
+     * frames means the header bytes themselves get misinterpreted as AAC
+     * syntax -- confirmed as the actual cause of a real, reported "no
+     * sound" bug against a 500, both directly and through slingbox_server.py,
+     * and now against a local-file capture of one too.
+     */
+    fun stripAdtsHeaderIfPresent(frame: ByteArray): ByteArray {
+        if (frame.size < 7) return frame
+        val b0 = frame[0].toInt() and 0xFF
+        val b1 = frame[1].toInt() and 0xFF
+        // The 12-bit ADTS sync word: byte 0 is always 0xFF, and the top
+        // nibble of byte 1 is always 0xF too.
+        if (b0 != 0xFF || (b1 and 0xF0) != 0xF0) return frame
+        val protectionAbsent = (b1 and 0x01) != 0
+        val headerLen = if (protectionAbsent) 7 else 9
+        if (frame.size <= headerLen) return frame
+        return frame.copyOfRange(headerLen, frame.size)
     }
 }

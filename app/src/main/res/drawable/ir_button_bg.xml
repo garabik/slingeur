@@ -3,20 +3,23 @@
      through it) with a visible outline, rather than a stock solid Button.
      D-pad/TV remote focus gets a distinct, brighter, thicker border, the
      only way to tell which button an OK press would activate when
-     navigating by D-pad instead of touch. -->
+     navigating by D-pad instead of touch. Pill-shaped (corner radius >=
+     half the button height), unlike app_control_button_bg.xml's square-ish
+     one, so IR remote keys read as one visually distinct class of button
+     from the app controls (Settings/Aspect/Relogin/Quit) at a glance. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape android:shape="rectangle">
             <solid android:color="#60000000" />
             <stroke android:width="4dp" android:color="#FFFFFFFF" />
-            <corners android:radius="8dp" />
+            <corners android:radius="28dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
             <solid android:color="#40000000" />
             <stroke android:width="2dp" android:color="#80FFFFFF" />
-            <corners android:radius="8dp" />
+            <corners android:radius="28dp" />
         </shape>
     </item>
 </selector>

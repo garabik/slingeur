@@ -50,7 +50,11 @@ class MainActivity : Activity() {
         for (box in boxes) {
             val rb = RadioButton(this)
             rb.id = android.view.View.generateViewId()
-            rb.text = "${box.name}  (${box.host}:${box.port})"
+            rb.text = if (SlingboxType.isLocalFile(box.slingboxType)) {
+                "${box.name}  (local file)"
+            } else {
+                "${box.name}  (${box.host}:${box.port})"
+            }
             rb.tag = box.id
             boxGroup.addView(rb)
             if (box.id == activeId) rb.isChecked = true

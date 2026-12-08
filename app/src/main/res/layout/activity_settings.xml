@@ -12,8 +12,14 @@
         <TextView android:id="@+id/buildInfoView" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:textSize="11sp" android:textColor="#888888" />
 
+        <!-- Same action as saveButton at the bottom; a long settings list
+             otherwise means scrolling all the way down just to save a quick
+             change made right up here at the top. -->
+        <Button android:id="@+id/saveButtonTop" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:text="Save and reconnect" />
+
         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:textStyle="bold" android:text="Slingbox settings" />
+            android:textStyle="bold" android:layout_marginTop="4dp" android:text="Slingbox settings" />
 
         <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:textStyle="bold" android:layout_marginTop="4dp" android:text="Video (current Slingbox)" />

@@ -1,16 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Background for the on-screen remote's non-IR "app control" buttons
+     (Settings/Aspect/Relogin/Quit): deliberately square-ish (a small
+     corner radius, not the pill shape ir_button_bg*.xml uses for the IR
+     remote keys), so these read as a visually distinct class of button at
+     a glance, not just a different tint of the same remote-key shape. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape android:shape="rectangle">
             <solid android:color="#60000000" />
             <stroke android:width="4dp" android:color="#FFFFFFFF" />
-            <corners android:radius="8dp" />
+            <corners android:radius="4dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
             <solid android:color="#40000000" />
             <stroke android:width="2dp" android:color="#80AAAAAA" />
-            <corners android:radius="8dp" />
+            <corners android:radius="4dp" />
         </shape>
     </item>
 </selector>

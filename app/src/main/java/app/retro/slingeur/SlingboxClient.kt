@@ -90,6 +90,49 @@ class SlingboxClient(
             return -1
         }
 
+        /** [openHttpVideoStream]'s resolved target, after [parseSlingerServerHost]
+         *  has sorted out which of the Host field, the Port field, and the
+         *  reference server's own configurable "urlbase" path each actually won. */
+        data class SlingerServerEndpoint(val host: String, val port: Int, val path: String)
+
+        /**
+         * Lets a Slinger-server box's "Host" field hold a full URL
+         * (`[http://]host[:port][/urlbase]`) instead of a bare hostname/IP,
+         * so a server running with a non-default `urlbase` config (see
+         * [openHttpVideoStream]'s own doc) or a non-default port can be
+         * reached without a separate field for each. `http://`/`https://`
+         * are both accepted and stripped either way -- this client only
+         * ever speaks plain HTTP (see [connectAndParseAsfOverHttp]), so
+         * there's no behavioral difference between them here.
+         *
+         * Precedence, per field: a port embedded in the URL always wins
+         * over [fallbackPort] (the separate Port field's own value); a path
+         * embedded in the URL always wins over the "/slingbox" default. A
+         * bare hostname/IP with no scheme, port, or path (the common case,
+         * and the only form this field used to accept at all) round-trips
+         * unchanged -- [fallbackPort] wins and the path defaults, exactly
+         * like before this existed.
+         */
+        fun parseSlingerServerHost(rawHost: String, fallbackPort: Int): SlingerServerEndpoint {
+            val trimmed = rawHost.trim()
+            val schemeStripped = when {
+                trimmed.startsWith("http://", ignoreCase = true) -> trimmed.substring(7)
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed.substring(8)
+                else -> trimmed
+            }
+            val slashIdx = schemeStripped.indexOf('/')
+            val hostPort = if (slashIdx >= 0) schemeStripped.substring(0, slashIdx) else schemeStripped
+            val path = if (slashIdx >= 0) schemeStripped.substring(slashIdx) else ""
+            val colonIdx = hostPort.lastIndexOf(':')
+            val portFromUrl = if (colonIdx >= 0) hostPort.substring(colonIdx + 1).toIntOrNull() else null
+            val host = if (colonIdx >= 0 && portFromUrl != null) hostPort.substring(0, colonIdx) else hostPort
+            return SlingerServerEndpoint(
+                host = host.ifBlank { trimmed },
+                port = portFromUrl ?: fallbackPort,
+                path = path.ifEmpty { "/slingbox" }
+            )
+        }
+
         private fun opcodeName(opcode: Int): String = when (opcode) {
             0x67 -> "LOGIN"
             0xc6 -> "SETUP_DYNAMIC_KEY"
@@ -449,6 +492,16 @@ class SlingboxClient(
             streamSocket?.close()
         } catch (_: Exception) {
         }
+        // Closing the socket above already closes its own input stream too,
+        // making this redundant (but harmless) for every other mode -- the
+        // one case that actually needs it is openLocalFileStream(), whose
+        // InputStream has no backing Socket at all, so streamSocket?.close()
+        // above never touches it and the underlying file descriptor would
+        // otherwise leak.
+        try {
+            streamIn?.close()
+        } catch (_: Exception) {
+        }
         streamSocket = null
         streamIn = null
     }
@@ -532,7 +585,37 @@ class SlingboxClient(
         s.getOutputStream().flush()
         skipHttpResponseHeaders(input)
         streamIn = input
+        return readStandardAsfHeader(input, "Stream closed while consuming header")
+    }
 
+    /**
+     * "Local file" mode: plays a previously-captured .asf file straight off
+     * local storage/SAF instead of talking to a real box at all -- [input]
+     * is expected to already be open (typically a SAF content Uri's
+     * InputStream, opened by the caller via ContentResolver, since this
+     * class otherwise has no Android Context/dependency at all) and
+     * positioned at the very start of the file. The file's bytes are
+     * assumed to already be a standard, unencrypted ASF stream -- the same
+     * format [connectAndParseAsfOverHttp]/[parseStandardAsfPacket] already
+     * handle for a Slinger server and for the untested 350/500/M1/M2 and
+     * 240 box types -- which matches what a raw Slingbox capture (or an
+     * ffmpeg-remuxed one) actually looks like on disk. No control channel
+     * exists in this mode at all, same reasoning as the Slinger-server case
+     * -- [host]/[port]/[password] are unused here, and IR sends/keepalive
+     * just quietly no-op (see [sendCmd]'s own null-check on [controlOut]).
+     */
+    fun openLocalFileStream(input: InputStream): StreamStart {
+        streamIn = input
+        return readStandardAsfHeader(input, "File ended while reading header")
+    }
+
+    /**
+     * Shared by [connectAndParseAsfOverHttp] and [openLocalFileStream]: finds
+     * the ASF Data Object GUID in [input]'s first few KB, consumes exactly
+     * up through it (leaving the stream position at the first Data Packet),
+     * and computes the fixed per-packet size from the parsed header.
+     */
+    private fun readStandardAsfHeader(input: InputStream, eofMessage: String): StreamStart {
         // The real ASF Header Object is typically a few hundred bytes (582 in
         // one real capture); 8KB comfortably covers any realistic one.
         val peekSize = 8192
@@ -544,8 +627,7 @@ class SlingboxClient(
         val headerLen = dataObjIdx + ASF_DATA_OBJECT_FIXED_SIZE
         val streamHeader = peekBuf.copyOfRange(0, headerLen)
 
-        val consumed = readFullyStream(input, headerLen)
-            ?: throw IllegalStateException("Stream closed while consuming header")
+        val consumed = readFullyStream(input, headerLen) ?: throw IllegalStateException(eofMessage)
         check(consumed.size == headerLen)
 
         val packetSize = AsfHeader.minDataPacketSize(streamHeader)

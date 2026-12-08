@@ -71,15 +71,30 @@
              PlayerActivity. A separate view from irFlashView rather than
              prepended to its own text: irFlashView's own visibility toggles
              GONE between individual IR sends, but this should stay visible
-             for the whole control-mode window regardless. -->
+             for the whole control-mode window regardless. A TextView with
+             the exact same textSize as irFlashView (not a plain View, which
+             is what this used to be): a View's own fixed dp height
+             doesn't match a TextView's real line height (font ascent/
+             descent/leading, generally taller than its nominal size), so
+             this row's total height changed depending on whether irFlashView
+             was GONE or VISIBLE, and since both are center_vertical, this
+             one visibly shifted position every time irFlashView toggled;
+             confirmed in practice as exactly the "jumps to the IR code
+             number and back" symptom. Matching textSize means both share
+             the same line height regardless, so the row's height (and this
+             view's position within it) never changes. The half-block glyph
+             (not the mobile-phone emoji this used to be either) is a plain
+             block-drawing character, not a font-dependent emoji; see the
+             power button's own revert for why that matters. -->
         <TextView
             android:id="@+id/controlModeIndicatorView"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
             android:textColor="#FF3B30"
             android:textSize="24sp"
             android:visibility="gone"
-            android:text="📱" />
+            android:text="▌" />
 
         <!-- Brief feedback flash for a sent IR command. See sendIr(). -->
         <TextView
@@ -159,22 +174,22 @@
                 android:orientation="vertical" android:layout_marginEnd="16dp">
                 <Button
                     android:id="@+id/settingsButton"
-                    style="@style/IrButtonWideGrey"
+                    style="@style/AppControlButton"
                     android:text="SETTINGS"
                     android:textSize="10sp" />
                 <Button
                     android:id="@+id/aspectButton"
-                    style="@style/IrButtonWideGrey"
+                    style="@style/AppControlButton"
                     android:text="16:9"
                     android:textSize="13sp" />
                 <Button
                     android:id="@+id/reloginButton"
-                    style="@style/IrButtonWideGrey"
+                    style="@style/AppControlButton"
                     android:text="RELOGIN"
                     android:textSize="10sp" />
                 <Button
                     android:id="@+id/quitButton"
-                    style="@style/IrButtonWideGrey"
+                    style="@style/AppControlButton"
                     android:text="QUIT"
                     android:textSize="12sp" />
             </LinearLayout>

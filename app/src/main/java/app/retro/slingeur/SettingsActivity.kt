@@ -105,6 +105,7 @@ class SettingsActivity : Activity() {
         fastVideoRelaunchCheck.isChecked = s.fastVideoRelaunchEnabled
 
         findViewById<Button>(R.id.saveButton).setOnClickListener { onSave() }
+        findViewById<Button>(R.id.saveButtonTop).setOnClickListener { onSave() }
         findViewById<Button>(R.id.disconnectButton).setOnClickListener { onDisconnect() }
     }
 
@@ -142,6 +143,7 @@ class SettingsActivity : Activity() {
             iframeRate = selectedBox?.iframeRate ?: 15,
             audioBitRate = selectedBox?.audioBitRate ?: 64,
             slingboxType = selectedBox?.slingboxType ?: "solo_pro_prohd",
+            localFileUri = selectedBox?.localFileUri,
             aspectRatio = when (aspectRatioGroup.checkedRadioButtonId) {
                 R.id.aspect169 -> "16:9"
                 R.id.aspectFit -> "fit"

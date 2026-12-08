@@ -58,9 +58,11 @@
         <item name="android:background">@drawable/ir_button_bg_blue</item>
     </style>
 
-    <!-- Used for Settings/Aspect, so they read as app controls rather than
-         IR remote buttons even though they share the same shape/sizing. -->
-    <style name="IrButtonWideGrey" parent="IrButtonWide">
-        <item name="android:background">@drawable/ir_button_bg_grey</item>
+    <!-- Used for Settings/Aspect/Relogin/Quit on the on-screen remote:
+         square-ish (app_control_button_bg), not just a different tint of
+         the IR buttons' own pill shape, so they read as app controls
+         rather than remote keys at a glance, not just on close inspection. -->
+    <style name="AppControlButton" parent="IrButtonWide">
+        <item name="android:background">@drawable/app_control_button_bg</item>
     </style>
 </resources>

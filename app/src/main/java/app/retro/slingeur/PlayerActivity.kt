@@ -94,7 +94,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var reloginButton: Button
     private lateinit var quitButton: Button
     private lateinit var irFlashView: TextView
-    private lateinit var controlModeIndicatorView: TextView
+    private lateinit var controlModeIndicatorView: View
     private lateinit var clockView: TextView
     private lateinit var brightnessFeedbackView: TextView
     private var irFlashHideRunnable: Runnable? = null
@@ -653,8 +653,32 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // from ordinary paced playback on this line -- worth flagging
             // directly rather than only inferring it from behavior.
             val controlSuffix = if (debugMessagesEnabled && controlModeActive) "  controlling" else ""
-            statusView.text = "%s   %dx%d  %.1ffps  backlog %.0fKB  %.0f kb/s (audio %.0f)  A/V offset %+.2fs%s%s%s".format(
-                lastStatusMessage, lastVideoWidth, lastVideoHeight, lastDisplayedVideoFps, backlogKB,
+            // "Full" here means the backlog depth at which MediaPacer.submit()
+            // itself would actually flag a problem (call onBacklogExceeded(),
+            // triggering an automatic resync) -- the deliberate buffer
+            // cushion PLUS the AUTO_CATCHUP_THRESHOLD_US of further slack it
+            // tolerates past that before reacting, not the cushion alone.
+            // Confirmed in practice as the right baseline, not just a
+            // simpler one: against the cushion alone, perfectly ordinary,
+            // untroubled backlog routinely read as several hundred percent
+            // (that slack is comfortably normal, by design -- see
+            // AUTO_CATCHUP_THRESHOLD_US's own comment), which looked like a
+            // problem that wasn't there. 100% here means "right at the edge
+            // of triggering a resync", not "at the configured buffer size".
+            // Left off entirely only when there's no session yet to read a
+            // frame rate from.
+            val cushionTargetKB = if (activeFrameRate > 0) {
+                val targetSec = activeBufferFrames.coerceAtLeast(0) / activeFrameRate.toDouble() +
+                    MediaPacer.AUTO_CATCHUP_THRESHOLD_US / 1_000_000.0
+                targetSec * (activeVideoBandwidth + activeAudioBitRate) * 1000.0 / 8.0 / 1024.0
+            } else 0.0
+            val backlogText = if (cushionTargetKB > 0) {
+                "%.0fKB (%.0f%%)".format(backlogKB, backlogKB / cushionTargetKB * 100.0)
+            } else {
+                "%.0fKB".format(backlogKB)
+            }
+            statusView.text = "%s   %dx%d  %.1ffps  backlog %s  %.0f kb/s (audio %.0f)  A/V offset %+.2fs%s%s%s".format(
+                lastStatusMessage, lastVideoWidth, lastVideoHeight, lastDisplayedVideoFps, backlogText,
                 lastDisplayedRateKbps, lastDisplayedAudioRateKbps, avOffsetSec, keySuffix, resyncSuffix, controlSuffix
             )
             if (clockView.visibility == android.view.View.VISIBLE) {
@@ -706,6 +730,63 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // immediately avoids that without needing any extra decode
         // throughput (see that method's own comment for why).
         mediaPacer?.startCushionRamp()
+        // See its own comment: the ramp above means the *gap* between
+        // successive audio chunks reaching AudioTrack grows for the next
+        // few seconds, which without this was audible as crackling
+        // (repeated brief underruns), not just a one-time hiccup.
+        applyAudioCushionRampSlowdown()
+    }
+
+    // Companion to startCushionRamp() above: AudioTrack's own
+    // pitch-preserving time-stretch (PlaybackParams with pitch left at 1.0
+    // while speed != 1.0 -- the same mechanism behind "play at 0.5x/2x
+    // speed" features) consumes already-buffered audio more slowly for
+    // exactly as long as the ramp is widening the gap between successive
+    // chunks, absorbing it smoothly instead of via repeated underrun/
+    // silence/restart cycles. Confirmed in practice: with anything more
+    // than a trivially small buffer-size setting, every tap/IR press
+    // produced audible crackling for a few seconds afterward, exactly
+    // matching the ramp's own duration.
+    //
+    // The math: startCushionRamp()'s own comment shows the deliberate
+    // delay added to each item grows linearly from ~0 to cushionUs over
+    // CUSHION_RAMP_DURATION_US (T) -- so the wall-clock gap between two
+    // items a fixed content-time interval apart widens at a *constant*
+    // rate of cushionUs/T throughout the ramp (the slope of a linear
+    // ramp doesn't change), meaning a single fixed speed for the whole
+    // ramp is enough to track it, rather than needing a continuously
+    // adjusted one: speed = T / (T + cushionUs) exactly cancels that
+    // widening rate.
+    private fun applyAudioCushionRampSlowdown() {
+        if (Build.VERSION.SDK_INT < 23) return
+        if (!activePacingEnabled) return // no cushion/ramp concept at all in this mode
+        val track = audioTrack ?: return
+        val frameIntervalUs = 1_000_000L / activeFrameRate.coerceAtLeast(1)
+        val cushionUs = activeBufferFrames.coerceAtLeast(0) * frameIntervalUs
+        if (cushionUs <= 0) return
+        val rawSpeed = MediaPacer.CUSHION_RAMP_DURATION_US.toDouble() /
+            (MediaPacer.CUSHION_RAMP_DURATION_US + cushionUs)
+        // Floored rather than left to go arbitrarily low for a large
+        // buffer-size setting -- a half-speed (or slower) slowdown would be
+        // its own, more jarring artifact than the crackling it's meant to
+        // avoid. A large enough cushion may still crackle some during the
+        // ramp with this floor in place; accepted as the better trade.
+        val speed = rawSpeed.toFloat().coerceAtLeast(0.75f)
+        try {
+            track.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
+        } catch (_: Exception) {
+            return
+        }
+        // Reverts exactly when the ramp itself completes (MediaPacer's own
+        // rampDeficitUs self-clears at the same CUSHION_RAMP_DURATION_US
+        // mark) -- from then on items are back to arriving at their normal
+        // real-time rate, so normal-speed playback is correct again.
+        uiHandler.postDelayed({
+            try {
+                audioTrack?.playbackParams = android.media.PlaybackParams().setSpeed(1f).setPitch(1f)
+            } catch (_: Exception) {
+            }
+        }, MediaPacer.CUSHION_RAMP_DURATION_US / 1000)
     }
     @Volatile private var lastVideoWidth = 0
     @Volatile private var lastVideoHeight = 0
@@ -844,7 +925,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             this,
             object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
-                    zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, MAX_ZOOM)
+                    val newScale = (zoomScale * detector.scaleFactor).coerceIn(1f, MAX_ZOOM)
+                    // Snaps to exactly unzoomed when pinching down to within
+                    // ZOOM_SNAP_THRESHOLD of it, rather than leaving the
+                    // gesture's last imprecise pinch value (e.g. 1.05x)
+                    // sitting there -- a deliberate "no zoom" is a real,
+                    // meaningfully different state from "almost no zoom"
+                    // (applyZoomPan's own pan clamping, the aspect-mode
+                    // interaction, etc.), so landing back on it exactly
+                    // matters, not just visually but for that state itself.
+                    zoomScale = if (newScale in 1f..1f + ZOOM_SNAP_THRESHOLD) 1f else newScale
                     applyZoomPan()
                     return true
                 }
@@ -958,6 +1048,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             KeyEvent.KEYCODE_F -> if (!shift) 63 else null // Fav
             KeyEvent.KEYCODE_I -> if (!shift) 46 else null // Info
             KeyEvent.KEYCODE_X -> if (!shift) 36 else null // Exit
+            KeyEvent.KEYCODE_L -> if (!shift) 21 else null // Last (this box's own "back")
+            // Android's own naming here is a frequent trap: KEYCODE_DEL is
+            // actually the Backspace key (deletes backward), and the key
+            // labeled "Delete"/"Del" on a PC keyboard sends
+            // KEYCODE_FORWARD_DEL instead. Both map to Exit here regardless
+            // -- confirmed in practice that at least one real hardware
+            // remote's "Del"-labeled button issues plain KEYCODE_DEL, not
+            // KEYCODE_FORWARD_DEL as a PC keyboard's Delete key would.
+            KeyEvent.KEYCODE_FORWARD_DEL -> 36 // Del -> Exit, same as x
+            KeyEvent.KEYCODE_DEL -> 36 // Del (some remotes) -> Exit, same as x
             KeyEvent.KEYCODE_P -> if (!shift) 1 else null // Power
             KeyEvent.KEYCODE_R -> if (shift) 74 else null // Find (red)
             KeyEvent.KEYCODE_Y -> if (shift) 76 else null // Txt (yellow)
@@ -1030,6 +1130,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             if (keyCode == KeyEvent.KEYCODE_ZOOM_IN || keyCode == KeyEvent.KEYCODE_TV_ZOOM_MODE ||
                 keyCode == KeyEvent.KEYCODE_Z) {
                 cycleZoom()
+                return true
+            }
+            // Dedicated "Zoom out" key, the same pinch-zoom levels in
+            // reverse -- see cycleZoomOut()'s own comment.
+            if (keyCode == KeyEvent.KEYCODE_ZOOM_OUT) {
+                cycleZoomOut()
                 return true
             }
             // Same as tapping the video: toggles the remote/top bar and
@@ -1138,6 +1244,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             zoomScale < 3f -> 3f
             zoomScale < 4f -> 4f
             else -> 1f
+        }
+        applyZoomPan()
+    }
+
+    // Mirror of cycleZoom(), same reasoning but the opposite direction:
+    // 4x -> 3x -> 2x -> back to unzoomed, picking the next step down from
+    // wherever zoomScale actually is. Wraps from unzoomed back to 4x, same
+    // as cycleZoom() wraps from 4x back to unzoomed -- a consistent cycle
+    // in either direction, not just a one-way ramp with no way back past
+    // either end without going all the way around.
+    private fun cycleZoomOut() {
+        zoomScale = when {
+            zoomScale > 3f -> 3f
+            zoomScale > 2f -> 2f
+            zoomScale > 1f -> 1f
+            else -> 4f
         }
         applyZoomPan()
     }
@@ -1551,6 +1673,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         private const val EDGE_WIDTH_DP = 48f
         private const val SWIPE_THRESHOLD_DP = 60f
         private const val MAX_ZOOM = 4f
+        // How close a pinch has to land to unzoomed (1.0x) to snap there
+        // exactly instead of leaving whatever imprecise value the gesture's
+        // last onScale callback happened to compute -- see its own call
+        // site comment. 8% chosen as "comfortably within normal pinch-
+        // release jitter" rather than a measured value.
+        private const val ZOOM_SNAP_THRESHOLD = 0.08f
         private const val PINCH_COOLDOWN_MS = 400L
         private const val ARROW_PAN_STEP_DP = 40f
         // Past this, debugTick's measured A/V offset is treated as a
@@ -2086,9 +2214,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         videoResumeMode = VideoResumeMode.NONE
 
         val isSlingerServer = SlingboxType.isSlingerServer(s.slingboxType)
+        val isLocalFile = SlingboxType.isLocalFile(s.slingboxType)
         val c: SlingboxClient
         val isSolo: Boolean
         val start: SlingboxClient.StreamStart
+        if (isSlingerServer || isLocalFile) {
+            // Neither of these ever reuses the previous attempt's client
+            // (unlike the real-box branch below, which explicitly manages
+            // reuseClient's own stream lifecycle itself) -- a fresh one is
+            // built every single time, including on every automatic retry.
+            // So the *previous* client's stream (if any; null on the very
+            // first attempt) would otherwise never get closed at all once
+            // this replaces it below: releaseSessionResources() between
+            // retries deliberately leaves the stream alone too (see its own
+            // call site a few lines up the call stack), on the assumption
+            // that whichever path reconnects will handle its own stream --
+            // true for the real-box branch (reuseClient.closeStream() right
+            // before reopening), but nothing did that here before this.
+            // Harmless for Slinger-server's rarer reconnects, but would leak
+            // a file descriptor on every single loop of a local file.
+            client?.closeStream()
+        }
         if (isSlingerServer) {
             // No login, no control channel, no resolution/decoder/bitrate/etc
             // -- those are the real box's own concern, decided by whatever
@@ -2096,9 +2242,42 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // sends. isSolo is always false here: the server re-emits a
             // standard, unencrypted ASF stream regardless of the real box's
             // own native protocol (see openHttpVideoStream's doc).
+            // The Host field doubles as a full URL for this type -- see
+            // SlingboxClient.parseSlingerServerHost's own doc for exactly
+            // which of the URL/the Port field/the "/slingbox" default wins
+            // for each of host/port/path.
+            val endpoint = SlingboxClient.parseSlingerServerHost(s.host, s.port)
+            c = SlingboxClient(endpoint.host, endpoint.port, s.password, log = { status(it) })
+            isSolo = false
+            start = c.openHttpVideoStream(endpoint.path)
+        } else if (isLocalFile) {
+            // See SlingboxType.KEY_LOCAL_FILE's own comment. host/port/
+            // password are meaningless here and never used; this
+            // SlingboxClient instance exists only to reuse its generic ASF
+            // demux/decrypt machinery (readAndDemuxPacket et al), not to
+            // open any real connection of its own.
+            val uriString = s.localFileUri
+            if (uriString.isNullOrEmpty()) {
+                status("No local file selected -- pick one in Manage Slingboxes")
+                return false
+            }
+            val input = try {
+                contentResolver.openInputStream(android.net.Uri.parse(uriString))?.buffered()
+            } catch (e: Exception) {
+                null
+            }
+            if (input == null) {
+                status("Could not open local file (permission revoked or file moved?)")
+                return false
+            }
             c = SlingboxClient(s.host, s.port, s.password, log = { status(it) })
             isSolo = false
-            start = c.openHttpVideoStream()
+            start = try {
+                c.openLocalFileStream(input)
+            } catch (e: Exception) {
+                status("Local file is not a valid ASF stream: $e")
+                return false
+            }
         } else {
             isSolo = SlingboxType.isSolo(s.slingboxType)
             var reused: SlingboxClient.StreamStart? = null
@@ -2714,6 +2893,19 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // over a session with heavy use -- even though real
                 // playback stayed close to correct the whole time.
                 if (vPendingBeforeClear > 10) {
+                    // Was silent before -- see this branch's own comment a
+                    // few lines up for why this is the one remaining place
+                    // here that can still genuinely break the reference
+                    // chain (requireKeyFrameToStart stays false right after
+                    // this regardless), with no diagnostic trail at all
+                    // until now. Logged, not yet acted on further, so a
+                    // reported glitch can actually be correlated against
+                    // this firing before deciding whether to also require
+                    // a fresh key frame here -- that fix trades this for a
+                    // potential freeze up to a full keyframe interval long,
+                    // which may well be the worse trade (see logcat22/23.txt's
+                    // own history of getting exactly that trade-off backwards).
+                    android.util.Log.w("SlingboxPlayer", "[resync] draining: genuine video backlog ($vPendingBeforeClear pending), clearing videoPump")
                     videoAccum.reset()
                     videoPtsMatcher.dropNewest(videoPump?.clear() ?: 0)
                     videoStarted = false
@@ -3436,7 +3628,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             }
                             if (e.mediaObjectOffset == 0) {
                                 if (audioAccum.size() > 0) {
-                                    submitAudioFrame(audioAccum.toByteArray(), audioFrameTimeMs)
+                                    // See AacConfig.stripAdtsHeaderIfPresent's own
+                                    // comment -- a no-op for a Solo/ProHD box's
+                                    // already-bare frames, but necessary for a
+                                    // 350/500/M1/M2 box (direct or via a Slinger
+                                    // server) and a local-file capture of either.
+                                    submitAudioFrame(AacConfig.stripAdtsHeaderIfPresent(audioAccum.toByteArray()), audioFrameTimeMs)
                                     audioAccum.reset()
                                 }
                                 // Same capture point as videoFrameTimeMs -- the box's own
@@ -4122,7 +4319,10 @@ private class MediaPacer(
     private val onAudioSubmit: (ByteArray) -> Unit
 ) {
     companion object {
-        private const val AUTO_CATCHUP_THRESHOLD_US = 2_000_000L
+        // Not private: debugTick's own backlog-percentage readout (same
+        // file) needs this to know what backlog actually counts as "full"
+        // -- see its own comment.
+        const val AUTO_CATCHUP_THRESHOLD_US = 2_000_000L
         // How overdue a single item can be at the moment it's actually about
         // to be dispatched before that, on its own, counts as the same kind
         // of backlog AUTO_CATCHUP_THRESHOLD_US above catches -- except that
@@ -4177,8 +4377,10 @@ private class MediaPacer(
         // decay back to zero (full cushion restored) -- see that method's
         // own comment for why this exists and why it's safe (no extra
         // decode throughput demanded, unlike advancing a schedule against a
-        // real backlog).
-        private const val CUSHION_RAMP_DURATION_US = 3_000_000L
+        // real backlog). Not private: controlModeExpireRunnable (same file)
+        // also needs this exact duration to time its own matching audio
+        // slowdown -- see its own comment.
+        const val CUSHION_RAMP_DURATION_US = 3_000_000L
     }
 
     // seq is a tiebreaker for items with equal ptsUs (see queue's own
