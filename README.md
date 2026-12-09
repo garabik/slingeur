@@ -5,14 +5,14 @@ to a Slingbox, if reachable by an IP number (or DNS record); or to a
 running Gerry Dazoo's [Slinger server](https://github.com/GerryDazoo/Slinger)
 as an alternative to an existing Slinger player or `ffplay`.
 
-Current package is here: https://github.com/garabik/slingeur/releases/download/v1.2/slingeur-1.2-debug.apk
+Current package is here: https://github.com/garabik/slingeur/releases/download/v1.3/slingeur-1.3-debug.apk
 
 
 *Warning*: this is vibe-coded, with the help of Claude Sonnet 5. Claude wrote
 all the code, based on Python implementation of Slinger server, video stream
 capture analysis and a lot of debugging and error-hunting, without access to an
 original client. It took about one week of intense discussion and iterative
-extending and testing, on and off.
+extending and testing, on and off, and a month of chasing disturbing playback bugs.
 
 This has been tested only with Slingbox ProHD, because this is all I have
 (technically, I own also a Slingbox Solo, but without a wall adapter).

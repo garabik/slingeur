@@ -1,3 +1,9 @@
+2026-12-09: version 1.3
+    - fix small video corruption on keypress in many places
+    - fix video playback oscillation/stutter under some conditions
+    - add audio slowback when filling a playback buffer
+    - arbitrary URLbase for connecting to a Slinger server supported
+    - several small UI tweaks
 2026-12-07: version 1.2
     - finally working A/V sync
     - fast reconnect when video parameters change
