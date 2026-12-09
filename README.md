@@ -65,7 +65,9 @@ platform SDK, nothing extra to fetch. Built APK ends up at
    one (name, host, port, password, video source, type). Multiple boxes can
    be saved; pick the active one with the radio list on the main screen.
    If connecting to a Slinger server, password and all other settings will
-   be ignored, those in server's `config.ini` will be used.
+   be ignored, those in server's `config.ini` will be used. You can use
+   `http://server:port/baseurl` in the host field, in that case the value from
+   the port field will be ignored..
 2. **Play**: select a box and tap *Play*.
 3. **While watching**:
    - Tap the video to show/hide the remote and top bar.
