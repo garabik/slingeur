@@ -30,7 +30,8 @@ preferably with low latency playback. Something that my
 
 But it has also some nice features for handheld devices with a touchscreen,
 such as remote-on-tap, pinch-zoom&pan, volume control by sliding a finger on
-the right border, brightness control by sliding a finger on the left border.
+the right border, brightness control by sliding a finger on the left border;
+and some features for being used on Android TV (on-screen navigable virtual remote).
 
 Native Android Slingbox client (Kotlin, direct `MediaCodec`, no ExoPlayer) —
 talks to a Slingbox (Solo/Pro/ProHD, or 350/500/M1/M2/240) directly over its
