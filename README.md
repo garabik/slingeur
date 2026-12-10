@@ -42,7 +42,7 @@ The minimun required Android version is 5.0 (Lollipop, untested).
 
 ## License
 
-To an extent anything produced by a LLM can be licensed, consider this 
+To an extent anything produced by a LLM can be licensed, consider this
 software to be under the [WTFPL](https://www.wtfpl.net/) version 2 license.
 
 ## Building
@@ -101,7 +101,7 @@ less usability. Slinger custom remotes are not supported.
 * i:    Info
 * x:    Exit
 * Del (either KEYCODE_DEL or KEYCODE_FORWARD_DEL, depending on the keyboard/remote):    Exit (same as x)
-* l:    Last (this box's own "back")
+* l:    Last
 * p:    Power
 * R / Y / B / G (uppercase, with a shift): coloured buttons (find/txt/audio/vmod)
 * Dedicated colour keys:    the same coloured buttons as above
@@ -110,9 +110,9 @@ less usability. Slinger custom remotes are not supported.
 * Tab / w:   Open Settings
 * long-press Menu / Settings key: Open Settings
 * Menu:  Menu
-* Zoom key / z: Cycle zoom: 2× → 3× → 4× → off
-* Zoom out key: Cycle zoom in reverse: 4× → 3× → 2× → off
-* c:    Toggle onscreen remote (same as tapping the video)
+* Zoom in / z: Cycle zoom: 2× → 3× → 4× → off
+* Zoom out: Cycle zoom in reverse: 4× → 3× → 2× → off
+* c:    Toggle onscreen remote (same as tapping the screen)
 * long-press c:  Toggle onscreen remote, make it navigable
 * long-press OK:    the same as long-press c
 * teletext key:     the same as long-press c
@@ -139,7 +139,7 @@ Keyboard mapping is hardwired in `app/src/main/java/app/retro/slingeur/PlayerAct
 
 Some of the settings explained:
 
-* **Resolution**: 640×480 is the maximum supported on ProHD; to go further, you need Slingbox 350 etc. (untested)
+* **Resolution**: 640×480 is the maximum supported on ProHD composite input; to go further, you need component or Slingbox 350 etc. (untested)
 * **Frame rate**: asks Slingbox for this frame rate. Depends on the resolution. 30 or 25 is a good choice.
 * **Aspect ratio**: use this aspect ratio for the video. Fit -- fits the screen; Zoom -- assumes 16/9 and zooms to 4/3 of the size (for letterboxed 16:9 within 4:3 broadcasting)
 * **Video decoder**: use Auto or Hardware, unless you have problems
