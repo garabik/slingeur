@@ -235,6 +235,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // on the debug row (see debugTick) rather than left permanently, so it
     // reads as "a resync just happened" rather than a stuck/confusing label.
     @Volatile private var lastResyncAtMs = 0L
+    // Sign of the slow corrector's own previously-computed *raw* step (-1,
+    // 0, or +1) -- see its own use, in debugTick, for why this tracks the
+    // raw step's sign specifically, not the (possibly heavily damped,
+    // rounding to near-zero) applied one. 0 means "no step computed yet"
+    // (or the corrector hasn't run since the last resync), never treated
+    // as a same-direction match against a future step.
+    @Volatile private var lastRawCorrectionStepSign = 0
+    // Multiplies the corrector's own raw step before it's applied -- see
+    // its own use for why this compounds down on repeated reversals
+    // rather than just damping once at a flat rate (confirmed in practice,
+    // logcat39.txt, as not enough on its own: a fixed 50% can still be
+    // too strong for a persistent, lag-driven oscillation, which would
+    // then just keep reversing at that same still-too-strong strength
+    // forever instead of ever actually settling). Floored, not allowed to
+    // reach zero, so a genuinely large bias can't get stuck unable to
+    // move at all -- see its own floor constant.
+    @Volatile private var correctionDampingFactor = 1.0
     // Which of doResync()'s three paths last ran -- "skip to keyframe"
     // (found one buffered, jumped to it), "draining" (none buffered,
     // fast-draining the queue instead -- see fastDrainBuffer), or "drop
@@ -302,6 +319,33 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // site, not by changing this value.
     private val AUDIO_PUMP_STUCK_THRESHOLD = 20
     private val AUDIO_PUMP_STUCK_TIMEOUT_MS = 4000L
+    // How long since the last resync before pumpsCalmEnough stops trusting
+    // pendingCount at all and just assumes things have settled -- see its
+    // own comment for why. Deliberately much longer than any ordinary
+    // resync-aftermath drain actually takes (seconds, not tens of seconds,
+    // in every case seen so far), so this can't mask a reading that's
+    // genuinely still settling, only override one that demonstrably isn't.
+    private val CALM_ENOUGH_RESYNC_AGE_MS = 10_000L
+    // Lower bound on correctionDampingFactor -- see its own field comment.
+    // 1/8th: low enough to meaningfully break a persistent, lag-driven
+    // oscillation (each halving toward this still roughly doubles how long
+    // the step size takes to decay away), but never low enough that a
+    // genuinely large, real bias is left with only a token-sized step to
+    // close it with.
+    private val CORRECTION_DAMPING_FLOOR = 0.125
+    // How much of the deficit MediaPacer.startCushionRamp()'s second
+    // (short, fixed-duration) phase is left to close -- see its own
+    // comment for why this needs to be small. Expressed in frames, not a
+    // raw duration, so it scales with frame rate the same way cushionUs
+    // itself does.
+    private val RAMP_TAIL_FRAMES = 3
+    // Shared by controlModeExpireRunnable (picks startCushionRamp()'s own
+    // tailUs argument) and applyAudioCushionRampSlowdown() (needs the same
+    // value to compute phase 2's matching real AudioTrack speed) -- kept
+    // as one function rather than two separately-maintained computations
+    // so they can't drift apart.
+    private fun rampTailUs(): Long =
+        RAMP_TAIL_FRAMES * (1_000_000L / activeFrameRate.coerceAtLeast(1))
     private val clockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
     private val debugTick = object : Runnable {
         override fun run() {
@@ -317,12 +361,43 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // link in that chain isn't available yet (no audio track, no
             // video frame rendered yet this session, or the device declined
             // to give a fresh timestamp -- see AudioTrack.getTimestamp()'s
-            // own docs for when that happens, e.g. right after start()).
+            // own docs for when that happens, e.g. right after start()) --
+            // or while a cushion-ramp slowdown is actively running (see
+            // currentAudioPlaybackSpeedPercent != 100 below).
             val avOffsetSec: Double = run {
                 val track = audioTrack
                 val sampleRate = audioSampleRateForTimestamp
                 val videoPtsMs = lastRenderedVideoPtsMs
-                if (track == null || sampleRate <= 0 || videoPtsMs < 0) {
+                // While a cushion-ramp slowdown is active, audio's own
+                // *real* content position genuinely does fall behind
+                // video's -- that's the ramp's whole mechanism (see
+                // applyAudioCushionRampSlowdown()'s own comment), not a
+                // measurement error, so the wall-time-scaling fix just
+                // below this block can't correct for it: that fix only
+                // accounts for elapsed time since the last AudioTrack
+                // timestamp, not for however long the slowdown has
+                // *already* been running. Confirmed in practice
+                // (logcat36.txt) as a real, if different, regression from
+                // the one that fix itself was for: a sustained ~-1s
+                // reading for the entire length of a large cushion's own
+                // phase-1 ramp (tens of seconds, not the ~3s the old
+                // single-phase ramp ever ran for), fed straight into the
+                // slow corrector below, which spent that whole stretch
+                // unwinding audioScheduleCorrectionUs by nearly a full
+                // second chasing a gap that was about to close on its own
+                // the moment the ramp ended anyway -- a real, lasting
+                // distortion of the one state the corrector's supposed to
+                // track (persistent device/stream bias), not a brief,
+                // self-correcting blip. Treating the whole reading as
+                // untrustworthy for the ramp's own duration, the same way
+                // "no audio track yet" or "no fresh timestamp" already
+                // are, protects every consumer at once (this debug
+                // display, the slow corrector, the hard resync trigger,
+                // videoCatchUpActive) rather than patching each
+                // separately.
+                if (track == null || sampleRate <= 0 || videoPtsMs < 0 ||
+                    currentAudioPlaybackSpeedPercent != 100
+                ) {
                     Double.NaN
                 } else {
                     val ts = android.media.AudioTimestamp()
@@ -333,28 +408,25 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         if (audiblePtsAtTsMs == null) {
                             Double.NaN
                         } else {
-                            // Scaled by the current playback speed -- see
-                            // applyAudioCushionRampSlowdown()'s own comment.
                             // Elapsed wall-clock time only equals elapsed
-                            // *content* time at normal (1.0x) speed; while
-                            // that slowdown is active, content advances
-                            // more slowly than the wall clock, so this used
-                            // to overestimate how far audio had actually
-                            // played for as long as the slowdown lasted.
-                            // Confirmed in practice (logcat32.txt) as a real
-                            // regression, not just a theoretical one: the
-                            // resulting inflated avOffsetSec reading fed
-                            // straight into both the slow corrector and the
-                            // fast catch-up bypass below, right as the
-                            // post-control-mode cushion ramp was also
-                            // reshaping the backlog -- enough to kick the
-                            // whole feedback loop into a sustained
-                            // oscillation (backlogKB/avOffset/catchUp all
-                            // cycling, never settling) that lasted for the
-                            // rest of that session, not just the ~3s the
-                            // slowdown itself was actually active for.
+                            // *content* time at normal (1.0x) speed --
+                            // currentAudioPlaybackSpeedPercent is guaranteed
+                            // 100 here (the guard above bails out to NaN
+                            // otherwise, same thread as this, so it can't
+                            // change in between), so no scaling is needed.
+                            // This used to scale by speed/100 instead of
+                            // bailing out -- confirmed in practice
+                            // (logcat32.txt) as insufficient on its own: it
+                            // only corrects for time elapsed *since* the
+                            // last AudioTrack timestamp, not for however
+                            // long the slowdown had already been running
+                            // before that, which (logcat36.txt, once the
+                            // ramp's own phase 1 could run for tens of
+                            // seconds rather than ~3) was the actual source
+                            // of a sustained, badly wrong reading -- see the
+                            // guard's own comment above.
                             val audiblePtsNowMs = audiblePtsAtTsMs +
-                                (System.nanoTime() - ts.nanoTime) / 1_000_000.0 * (currentAudioPlaybackSpeedPercent / 100.0)
+                                (System.nanoTime() - ts.nanoTime) / 1_000_000.0
                             val raw = (audiblePtsNowMs - videoPtsMs) / 1000.0
                             // Treated as untrustworthy, not as a real
                             // reading, past this point -- confirmed in
@@ -481,7 +553,23 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // never reacting at all -- deliberately still well under
             // AUDIO_PUMP_STUCK_THRESHOLD, so this and the watchdog below
             // don't contend over the same range.
-            val pumpsCalmEnough = vPendingNow <= 16 && aPendingNow <= 16
+            //
+            // Overridden once it's been a good while (CALM_ENOUGH_RESYNC_AGE_MS)
+            // since any resync at all -- confirmed in practice (logcat35.txt)
+            // as a second, distinct gap from the one logcat7.txt fixed above:
+            // a *stable*, non-transient elevated pendingCount -- no resync
+            // anywhere nearby, not draining from one, just steadily sitting
+            // there (the audio decode pipeline's own real sustainable
+            // throughput for this stream, not a disturbance) -- stayed
+            // above 16 for minutes on end, with nothing here ever letting
+            // the slow corrector see even one reading in all that time. The
+            // premise behind the plain threshold above -- logcat9.txt's "a
+            // resync's own aftermath disturbs the reading for a few
+            // seconds" -- doesn't hold once a resync is this stale; whatever
+            // pendingCount reads by then is the honest current state, not a
+            // disturbance to wait out.
+            val pumpsCalmEnough = (vPendingNow <= 16 && aPendingNow <= 16) ||
+                now - lastResyncAtMs > CALM_ENOUGH_RESYNC_AGE_MS
             if (!avOffsetSec.isNaN() && kotlin.math.abs(avOffsetSec) > 1.5 && now - lastResyncAtMs > 3000 && pumpsQuiet) {
                 resyncRequested = true
             }
@@ -544,11 +632,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // comment. Worth naming honestly: accumulating a step into a
             // running total every tick is integral action, not proportional
             // (a true P term would set the output directly from the current
-            // error, not add to whatever's already there) -- no derivative
-            // term, deliberately, since avOffsetSec is noisy enough already
-            // (quantized by chunk/frame size, and perturbed by resyncs and
-            // videoCatchUpActive) that differentiating it would amplify
-            // exactly the wrong thing rather than damp anything.
+            // error, not add to whatever's already there). The reversal-based
+            // damping below is NOT a derivative term on the raw reading --
+            // differentiating avOffsetSec itself is deliberately avoided (it's
+            // noisy enough already, quantized by chunk/frame size and
+            // perturbed by resyncs/videoCatchUpActive, that differentiating it
+            // would amplify exactly the wrong thing) -- it only ever compares
+            // this loop's own two most recently *applied* steps.
             //
             // Gated on pumpsCalmEnough (see its own comment for why this
             // uses the looser threshold, not pumpsQuiet), not just the
@@ -578,33 +668,85 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // the measured residual itself instead has its fixed
                     // point where that residual is actually zero.
                     val measuredOffsetUs = (avOffsetSec * 1_000_000.0).toLong()
-                    val step = (measuredOffsetUs * 0.18).toLong().coerceIn(-25_000L, 25_000L)
-                    // Capped at +600ms (audio-delay side) / -1.5s
-                    // (video-delay side) -- see this field's own class-level
-                    // comment for why audio's side has a real
-                    // buffer-starvation ceiling of its own and video's
-                    // doesn't. Raised from +300ms: confirmed in practice
-                    // (logcat5.txt) as still pinned at +300ms for 20+
-                    // seconds straight with pumpsQuiet/pumpsCalmEnough true
-                    // nearly the whole time (so not gate-blocked, genuinely capped) --
-                    // the real bias at some bitrates needs more than 300ms
-                    // to close. +600ms was a deliberate further experiment
-                    // at first, not a known-safe value -- now confirmed in
-                    // practice (logcat10/11/15.txt) to sometimes actually
-                    // cause the predicted AudioTrack "disabled due to
-                    // previous underrun, restarting" (its own hardware
-                    // buffer, much smaller than 600ms, running dry before
-                    // deliberately-delayed data arrives) -- but accepted
-                    // explicitly as the better trade: a brief, occasional,
-                    // tap-triggered scratch/click at the underrun boundary,
-                    // against a residual A/V offset that otherwise doesn't
-                    // close at all. A gap larger than 1.5s (confirmed in
-                    // practice, logcat8.txt: -1.7 to -2s, and once -4.7s)
-                    // still can't be fully closed by this alone -- it'll
-                    // climb to the cap and stop there, leaving a residual --
-                    // but that's still strictly better than never climbing
-                    // at all.
-                    pacer.audioScheduleCorrectionUs = (pacer.audioScheduleCorrectionUs + step).coerceIn(-1_500_000L, 600_000L)
+                    val rawStep = (measuredOffsetUs * 0.18).toLong().coerceIn(-25_000L, 25_000L)
+                    val rawSign = if (rawStep > 0) 1 else if (rawStep < 0) -1 else 0
+                    // Compounding damping, not a flat one-time halving --
+                    // confirmed in practice (logcat39.txt) as a real,
+                    // sustained oscillation once the cap above was raised to
+                    // 1.5s: a bias that used to get clamped quickly at the
+                    // old 600ms ceiling now had far more room to swing before
+                    // anything bounded it, and this loop's own lag (a corr
+                    // change takes a while to reach items that are actually
+                    // dispatched and measured) meant each swing overshot past
+                    // zero, reversed, and overshot the other way again -- corr
+                    // ranging over a full 1.3s and avOffsetSec itself swinging
+                    // roughly +-0.5-0.6s, repeatedly, never settling. A flat
+                    // halving on every reversal was tried first and rejected
+                    // before this ever shipped: it only ever cuts the
+                    // effective gain by a fixed 2x, which has no guarantee of
+                    // actually being enough -- a lag/gain mismatch severe
+                    // enough that even half-strength still overshoots would
+                    // just keep reversing at that same still-too-strong half
+                    // strength forever, a smaller-amplitude version of the
+                    // exact same unresolved loop. Halving again on every
+                    // further consecutive reversal instead means the
+                    // effective gain keeps shrinking each cycle -- 1.0, 0.5,
+                    // 0.25, 0.125... -- until it drops low enough that the
+                    // overshoot that was sustaining the reversals stops
+                    // happening, rather than settling at one fixed strength
+                    // that might still be exactly as unstable as the
+                    // original. A reversal is the signature of overshoot (the
+                    // previous step(s) already pushed past where avOffsetSec
+                    // actually needed to land, and this is now correcting
+                    // back the other way), not a genuine new bias that
+                    // happens to point the opposite direction -- a real new
+                    // bias keeps agreeing with itself tick after tick instead
+                    // of flipping right back, which is exactly when this
+                    // recovers back toward full strength again, at the same
+                    // geometric rate it was damped down. Floored at
+                    // CORRECTION_DAMPING_FLOOR, not allowed to reach zero --
+                    // per the user's own explicit ask, a genuinely large, real
+                    // bias still needs *some* chance to actually close, not to
+                    // get damped into never moving again.
+                    if (rawSign != 0 && lastRawCorrectionStepSign != 0 && rawSign != lastRawCorrectionStepSign) {
+                        correctionDampingFactor =
+                            (correctionDampingFactor / 2.0).coerceAtLeast(CORRECTION_DAMPING_FLOOR)
+                    } else if (rawSign != 0) {
+                        correctionDampingFactor = (correctionDampingFactor * 2.0).coerceAtMost(1.0)
+                    }
+                    if (rawSign != 0) lastRawCorrectionStepSign = rawSign
+                    val step = (rawStep * correctionDampingFactor).toLong()
+                    // Capped at +1.5s (audio-delay side) / -1.5s
+                    // (video-delay side) -- now symmetric, deliberately
+                    // matched to the hard avOffsetSec trigger just below
+                    // (abs(avOffsetSec) > 1.5) rather than picked
+                    // independently -- see audioScheduleCorrectionUs's own
+                    // class-level comment for the full history (300ms,
+                    // then 600ms, each a deliberate experiment) and for why
+                    // audio's side has a real buffer-starvation ceiling
+                    // video's doesn't. Raising it this far closes a real
+                    // dead zone, confirmed in practice (logcat35.txt): a
+                    // persistent ~0.5-0.9s bias sat pinned at the old
+                    // +600ms cap for nearly 30 seconds straight, too big to
+                    // close (climbs to the cap and stops) but too small to
+                    // trip the 1.5s hard trigger -- nothing recovered it
+                    // until a tap's own resync interrupted it. Matching the
+                    // two thresholds exactly means there's no longer a
+                    // range a bias can get stuck in: whatever this alone
+                    // still can't close is, by definition, already at or
+                    // past what the hard trigger reacts to instead. A gap
+                    // larger than 1.5s itself (confirmed in practice,
+                    // logcat8.txt: -1.7 to -2s, and once -4.7s) still can't
+                    // be fully closed by this alone -- it'll climb to the
+                    // cap and stop there, leaving a residual -- but that's
+                    // still strictly better than never climbing at all.
+                    // Raising the cap this much does raise the known
+                    // underrun-click risk (see the class-level comment)
+                    // further still -- accepted as the better trade against
+                    // a bias that otherwise doesn't recover on its own;
+                    // worth watching whether that click grows noticeably
+                    // more frequent in practice now.
+                    pacer.audioScheduleCorrectionUs = (pacer.audioScheduleCorrectionUs + step).coerceIn(-1_500_000L, 1_500_000L)
                 }
             }
             // Separate from both branches above and deliberately not gated
@@ -736,7 +878,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // large cushion. Ramping it back in instead of applying it in full
         // immediately avoids that without needing any extra decode
         // throughput (see that method's own comment for why).
-        mediaPacer?.startCushionRamp()
+        mediaPacer?.startCushionRamp(rampTailUs())
         // See its own comment: the ramp above means the *gap* between
         // successive audio chunks reaching AudioTrack grows for the next
         // few seconds, which without this was audible as crackling
@@ -755,34 +897,103 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // produced audible crackling for a few seconds afterward, exactly
     // matching the ramp's own duration.
     //
-    // The math: startCushionRamp()'s own comment shows the deliberate
-    // delay added to each item grows linearly from ~0 to cushionUs over
-    // CUSHION_RAMP_DURATION_US (T) -- so the wall-clock gap between two
-    // items a fixed content-time interval apart widens at a *constant*
-    // rate of cushionUs/T throughout the ramp (the slope of a linear
-    // ramp doesn't change), meaning a single fixed speed for the whole
-    // ramp is enough to track it, rather than needing a continuously
-    // adjusted one: speed = T / (T + cushionUs) exactly cancels that
-    // widening rate.
+    // Two phases here, matching MediaPacer.startCushionRamp()'s own two
+    // phases exactly (see its own comment for why there are two, and for
+    // the full math) -- the real AudioTrack speed applied here must track
+    // the deliberate-delay schedule that method sets up, or the two drift
+    // apart and this is either slower or faster than the gap it's meant to
+    // absorb. Phase 1 is held flat at RAMP_PHASE1_SPEED for exactly
+    // phase1DurationUs (the same duration startCushionRamp() itself
+    // derives from the same inputs); phase 2 uses the original
+    // single-phase scheme's own math (a fixed speed for a fixed
+    // CUSHION_RAMP_DURATION_US), just applied to the small tail left after
+    // phase 1 instead of the whole cushion.
     private fun applyAudioCushionRampSlowdown() {
         if (Build.VERSION.SDK_INT < 23) return
         if (!activePacingEnabled) return // no cushion/ramp concept at all in this mode
-        val track = audioTrack ?: return
+        if (audioTrack == null) return
+        // Supersedes whatever a previous call to this same method still
+        // has scheduled -- see pendingRampCallback's own field comment for
+        // why a still-in-flight ramp from an earlier control-mode exit
+        // can't just be left to finish on its own schedule alongside this
+        // new one.
+        cancelPendingRampCallback()
         val frameIntervalUs = 1_000_000L / activeFrameRate.coerceAtLeast(1)
         val cushionUs = activeBufferFrames.coerceAtLeast(0) * frameIntervalUs
         if (cushionUs <= 0) return
-        val rawSpeed = MediaPacer.CUSHION_RAMP_DURATION_US.toDouble() /
-            (MediaPacer.CUSHION_RAMP_DURATION_US + cushionUs)
-        // Floored rather than left to go arbitrarily low for a large
-        // buffer-size setting -- too slow a slowdown would be its own, more
-        // jarring artifact than the crackling it's meant to avoid.
-        // Raised from 0.75 to 0.9: confirmed in practice that 0.75 was
-        // itself noticeably disturbing. A large enough cushion may still
-        // crackle some during the ramp with this floor in place; accepted
-        // as the better trade.
-        val speed = rawSpeed.toFloat().coerceAtLeast(0.9f)
+        val tailUs = rampTailUs().coerceIn(0L, cushionUs)
+        val phase1DurationUs = ((cushionUs - tailUs) / (1.0 - MediaPacer.RAMP_PHASE1_SPEED)).toLong()
+        // Same speed = T / (T + deficit) formula the original single-phase
+        // version used for the whole cushion -- applied to just tailUs
+        // (a few frames' worth) here, which is small enough that this
+        // normally comes out comfortably above RAMP_PHASE1_SPEED on its
+        // own. Floored anyway, defensively, for a low enough frame rate
+        // that "a few frames" stops being a short duration (e.g. well
+        // under 10fps) -- not expected to actually bind at ordinary rates.
+        val phase2Speed = (MediaPacer.CUSHION_RAMP_DURATION_US.toDouble() /
+            (MediaPacer.CUSHION_RAMP_DURATION_US + tailUs)).toFloat()
+            .coerceAtLeast(MediaPacer.RAMP_PHASE1_SPEED)
+        val revert = Runnable {
+            pendingRampCallback = null
+            setAudioRampSpeed(1f)
+        }
+        // Reverts exactly when phase 2 completes (MediaPacer's own
+        // rampDeficitUs self-clears at the same point) -- from then on
+        // items are back to arriving at their normal real-time rate, so
+        // normal-speed playback is correct again.
+        val startPhase2 = Runnable {
+            setAudioRampSpeed(phase2Speed)
+            pendingRampCallback = revert
+            uiHandler.postDelayed(revert, MediaPacer.CUSHION_RAMP_DURATION_US / 1000)
+        }
+        if (phase1DurationUs > 0) {
+            setAudioRampSpeed(MediaPacer.RAMP_PHASE1_SPEED)
+            pendingRampCallback = startPhase2
+            uiHandler.postDelayed(startPhase2, phase1DurationUs / 1000)
+        } else {
+            // Cushion small enough that it's entirely "tail" -- nothing
+            // for phase 1 to do, go straight to phase 2's own short ramp.
+            startPhase2.run()
+        }
+    }
+
+    // Whichever of applyAudioCushionRampSlowdown()'s own Runnables
+    // (startPhase2, or revert once phase 2 itself has started) is
+    // currently sitting in uiHandler's queue, waiting for its delay to
+    // elapse -- null once nothing from this ramp is still pending (either
+    // it ran to completion, or was cancelled). Needed because
+    // uiHandler.postDelayed() has no return value to cancel by; without
+    // tracking the Runnable itself, nothing could call removeCallbacks()
+    // on exactly this one later. Confirmed in practice as a real gap, not
+    // just a theoretical one: re-entering control mode while an earlier
+    // ramp's own callback was still pending left that callback free to
+    // fire later regardless -- either stomping a second, independently
+    // scheduled ramp from a second control-mode exit with its own (by
+    // then stale) speed value, or, if control mode happened to still be
+    // active when it fired, applying a slowdown to what was supposed to
+    // be full-speed direct-fed audio. See enterOrExtendControlMode() and
+    // cancelPendingRampCallback().
+    private var pendingRampCallback: Runnable? = null
+
+    // Cancels whatever's in pendingRampCallback, if anything, and leaves
+    // audio at normal speed -- shared by applyAudioCushionRampSlowdown()
+    // itself (a fresh ramp always supersedes an older still-running one)
+    // and enterOrExtendControlMode() (control mode starting/extending
+    // always means direct-fed, full-speed audio from this instant on,
+    // regardless of what any earlier ramp was still in the middle of).
+    private fun cancelPendingRampCallback() {
+        pendingRampCallback?.let { uiHandler.removeCallbacks(it) }
+        pendingRampCallback = null
+        setAudioRampSpeed(1f)
+    }
+
+    // Shared by applyAudioCushionRampSlowdown()'s two phases and its own
+    // final revert -- re-reads audioTrack live each time rather than
+    // closing over one snapshot, since a session restart could replace it
+    // in between a phase starting and its own delayed callback firing.
+    private fun setAudioRampSpeed(speed: Float) {
         try {
-            track.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
+            audioTrack?.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
         } catch (_: Exception) {
             return
         }
@@ -791,17 +1002,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // crackling as usual" apart from "the slowdown itself isn't
         // engaging" without this.
         currentAudioPlaybackSpeedPercent = (speed * 100).toInt()
-        // Reverts exactly when the ramp itself completes (MediaPacer's own
-        // rampDeficitUs self-clears at the same CUSHION_RAMP_DURATION_US
-        // mark) -- from then on items are back to arriving at their normal
-        // real-time rate, so normal-speed playback is correct again.
-        uiHandler.postDelayed({
-            try {
-                audioTrack?.playbackParams = android.media.PlaybackParams().setSpeed(1f).setPitch(1f)
-            } catch (_: Exception) {
-            }
-            currentAudioPlaybackSpeedPercent = 100
-        }, MediaPacer.CUSHION_RAMP_DURATION_US / 1000)
     }
     // See applyAudioCushionRampSlowdown()'s own comment -- 100 means normal
     // speed (the common case, and also debugTick's own "nothing to show"
@@ -1712,15 +1912,24 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     // See controlModeActive's own field comment. Idempotent/safe to call
     // repeatedly in quick succession (e.g. several channel-up presses) --
-    // each call just re-arms the expiry timer and re-requests the same
+    // each call just re-arms the expiry timer, re-requests the same
     // resync (dropping to the latest buffered key frame, or whatever's
-    // next if none is buffered -- see doResync()'s own "draining" branch).
+    // next if none is buffered -- see doResync()'s own "draining" branch),
+    // and cancels/reverts any cushion-ramp slowdown still running from an
+    // earlier control-mode exit (see cancelPendingRampCallback()'s own
+    // comment).
     private fun enterOrExtendControlMode() {
         controlModeActive = true
         controlModeIndicatorView.visibility = android.view.View.VISIBLE
         resyncRequested = true
         uiHandler.removeCallbacks(controlModeExpireRunnable)
         uiHandler.postDelayed(controlModeExpireRunnable, CONTROL_MODE_DURATION_MS)
+        // See pendingRampCallback's own field comment: control mode means
+        // direct-fed, full-speed audio from this instant on, regardless of
+        // whether an earlier control-mode exit's own cushion-ramp slowdown
+        // was still in the middle of running (or still had a delayed step
+        // of its own pending) when this one started.
+        cancelPendingRampCallback()
     }
 
     // Re-clamps pan to whatever the current zoom level actually allows (the
@@ -2806,6 +3015,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // that has nothing to actually jump to.
         fun doResync() {
             lastResyncAtMs = System.currentTimeMillis()
+            // See their own field comments -- a resync is exactly the kind
+            // of event that can legitimately flip which direction corr
+            // needs to move next, and/or genuinely need full strength right
+            // away, so the reversal-damping in debugTick shouldn't treat
+            // that flip as overshoot from its own momentum, nor stay
+            // damped down from whatever happened before this resync.
+            lastRawCorrectionStepSign = 0
+            correctionDampingFactor = 1.0
             if (!activePacingEnabled && !controlModeActive) {
                 // Pacing is off and control mode isn't active either --
                 // frames already bypass MediaPacer entirely (see
@@ -3575,8 +3792,32 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // The clock anchor was being measured against a decoder that
             // (by this theory) had already stopped actually playing
             // anything for a while -- rebase it rather than resume against
-            // a now-stale relationship.
-            mediaPacer?.rebaseOffset()
+            // a now-stale relationship. pacer.reset(), not the lighter
+            // rebaseOffset() -- this function runs on the demux thread
+            // (same as submit()), not rebaseOffset()'s own UI-thread caller
+            // that's the one reason that lighter version can't also clear
+            // the queue (see its own comment) -- so there's no reason to
+            // settle for it here. Confirmed in practice (logcat37.txt) as
+            // a real gap from using it anyway: this handler's own stop()/
+            // release()/start() sequence blocks the demux thread for up to
+            // 2 seconds (the latch await above), during which whatever was
+            // already queued in the pacer -- anchored under the *old*
+            // offsetUs -- just sits there untouched; rebaseOffset() then
+            // nulled offsetUs immediately, so the very next submit()
+            // re-anchors fresh while that stale backlog is still sitting
+            // in the same queue, racing it exactly the way
+            // rebaseOffsetOnceDrained()'s own comment describes for a
+            // different caller -- observed as a sustained, self-sustaining
+            // cycle of backlog-triggered resyncs and a climbing
+            // audioScheduleCorrectionUs that never actually closed the gap,
+            // not the brief one-off blip a clean restart should cause.
+            // videoPtsMatcher needs the same per-stream drop pacer.reset()
+            // itself can't do alone -- audioPtsMatcher was already cleared
+            // wholesale just above, so nothing further is needed there.
+            mediaPacer?.let { pacer ->
+                pacer.reset()
+                videoPtsMatcher.dropNewest(pacer.lastDroppedVideoCount)
+            }
         }
 
         /**
@@ -4580,14 +4821,25 @@ private class MediaPacer(
         // wait the whole time. Short enough to make that invisible in
         // practice, long enough not to turn this into a busy-loop.
         private const val DISPATCH_SLICE_MS = 50L
-        // How long startCushionRamp()'s deliberate-delay reduction takes to
-        // decay back to zero (full cushion restored) -- see that method's
-        // own comment for why this exists and why it's safe (no extra
-        // decode throughput demanded, unlike advancing a schedule against a
-        // real backlog). Not private: controlModeExpireRunnable (same file)
-        // also needs this exact duration to time its own matching audio
-        // slowdown -- see its own comment.
+        // How long the *second* phase of startCushionRamp()'s deliberate-
+        // delay reduction (the final few frames' worth, after the flat
+        // RAMP_PHASE1_SPEED phase below has closed most of the deficit --
+        // see startCushionRamp()'s own comment for why there are two
+        // phases) takes to decay back to zero (full cushion restored).
+        // Not private: controlModeExpireRunnable (same file) also needs
+        // this exact duration to time its own matching audio slowdown --
+        // see its own comment.
         const val CUSHION_RAMP_DURATION_US = 3_000_000L
+        // The flat speed held for however long startCushionRamp()'s first
+        // phase takes to close most of the cushion deficit -- see its own
+        // comment. Not private: controlModeExpireRunnable needs this exact
+        // value to apply the matching real AudioTrack slowdown; defined
+        // here, not there, so the two can never drift out of sync with
+        // each other the way a separately-chosen floor constant could.
+        // 0.9f rather than lower: confirmed in practice that slower was
+        // itself noticeably disturbing (see applyAudioCushionRampSlowdown()'s
+        // own history of this value).
+        const val RAMP_PHASE1_SPEED = 0.9f
     }
 
     // seq is a tiebreaker for items with equal ptsUs (see queue's own
@@ -4720,17 +4972,29 @@ private class MediaPacer(
     // "disabled due to previous underrun, restarting" -- on hardware
     // with no decode-throughput concerns at all, i.e. not the decode-
     // backlog failure mode this comment used to assume was the only
-    // risk). That's why the positive (audio-delay) side of this value is
-    // capped much lower than video's -- currently 600ms (coerceIn
-    // (-1_500_000L, 600_000L)). History: disabled entirely (coerceIn(...,
-    // 0L)) for a spell while a separate, now-resolved choppy/resync issue
-    // was chased; 150ms, then 300ms as a deliberate experiment against the
-    // device's own measured buffer size (~160ms, from the
-    // AUDIO_OUTPUT_FLAG_FAST-denied frameCount=5152 @ 32kHz logcat line);
-    // raised again to 600ms after confirming (logcat5.txt) the corrector
-    // genuinely pins at whatever this cap is for 20+ seconds at some
-    // bitrates, not blocked by anything else -- still an experiment, not a
-    // value confirmed safe against underruns at this size. This class
+    // risk). That's why the positive (audio-delay) side of this value used
+    // to be capped much lower than video's. History: disabled entirely
+    // (coerceIn(..., 0L)) for a spell while a separate, now-resolved
+    // choppy/resync issue was chased; 150ms, then 300ms as a deliberate
+    // experiment against the device's own measured buffer size (~160ms,
+    // from the AUDIO_OUTPUT_FLAG_FAST-denied frameCount=5152 @ 32kHz
+    // logcat line); raised again to 600ms after confirming (logcat5.txt)
+    // the corrector genuinely pins at whatever this cap is for 20+ seconds
+    // at some bitrates, not blocked by anything else. Now raised once more,
+    // to 1.5s -- matching PlayerActivity's own hard avOffsetSec trigger
+    // exactly (coerceIn(-1_500_000L, 1_500_000L), both sides now equal) --
+    // confirmed in practice (logcat35.txt) as needed to close a real dead
+    // zone the asymmetric 600ms cap left open: a persistent bias between
+    // 600ms and the 1.5s hard-trigger threshold is too big for this
+    // corrector to ever close on its own (climbs straight to whatever its
+    // cap is and stops there) but too small to trip the hard trigger, so
+    // it would just sit there, unrecovered, until something else (in
+    // practice, a tap) happened to interrupt it. Matching the two
+    // thresholds exactly means whatever this corrector still can't close
+    // is, by definition, already at or past what the hard trigger reacts
+    // to instead -- no gap between them for a bias to get stuck in. Still
+    // not a value confirmed safe against underruns at this size -- the
+    // same risk above applies at any cap, more so the higher it goes. This class
     // never writes its own field (see below), so that cap -- lives in
     // PlayerActivity's debugTick instead, at every
     // assignment. Owned and nudged from outside
@@ -4778,9 +5042,26 @@ private class MediaPacer(
     // Set by startCushionRamp(), nulled again once the ramp completes --
     // see that method's own comment. Read in submit() to compute how much
     // of the deliberate cushion delay to withhold from *both* streams
-    // equally right now, decaying back to 0 (full cushion) over
-    // CUSHION_RAMP_DURATION_US.
+    // equally right now: withholding the full amount captured in
+    // cushionRampCushionAtStartUs down to cushionRampTailUs during the
+    // flat-speed first phase (cushionRampPhase1DurationUs long), then the
+    // rest, down to 0 (full cushion), during the second phase
+    // (CUSHION_RAMP_DURATION_US long).
     @Volatile private var cushionRampStartUs: Long? = null
+    // cushionUs's own value at the moment startCushionRamp() was called --
+    // captured once rather than read live, so a mid-ramp updateCushion()
+    // call (the buffer-size setting changing) can't retroactively change
+    // how much this ramp itself still has left to close.
+    @Volatile private var cushionRampCushionAtStartUs: Long = 0L
+    // How much of the deficit is left to close during the ramp's second
+    // phase -- see startCushionRamp()'s own comment for why this is
+    // deliberately small (a few frames' worth) rather than the whole
+    // cushion.
+    @Volatile private var cushionRampTailUs: Long = 0L
+    // How long the first (flat RAMP_PHASE1_SPEED) phase lasts, derived
+    // once at startCushionRamp() time from how much deficit it alone needs
+    // to close -- see that method's own comment for the math.
+    @Volatile private var cushionRampPhase1DurationUs: Long = 0L
 
     private fun nowUs(): Long = System.nanoTime() / 1000
 
@@ -5120,15 +5401,26 @@ private class MediaPacer(
         // See startCushionRamp()'s own comment. Computed fresh per submit()
         // call (not cached), so it keeps shrinking smoothly as real time
         // passes across many calls from both streams; self-clearing once
-        // the ramp duration has elapsed so this becomes a no-op again
+        // the ramp (both phases) has elapsed so this becomes a no-op again
         // without PlayerActivity needing to track or cancel it.
         val rampDeficitUs = cushionRampStartUs?.let { start ->
             val elapsed = nowUs() - start
-            if (elapsed >= CUSHION_RAMP_DURATION_US) {
-                cushionRampStartUs = null
-                0L
-            } else {
-                cushionUs - (cushionUs * elapsed / CUSHION_RAMP_DURATION_US)
+            val phase1DurationUs = cushionRampPhase1DurationUs
+            val tailUs = cushionRampTailUs
+            when {
+                elapsed < phase1DurationUs ->
+                    // Flat RAMP_PHASE1_SPEED the whole time here, so the
+                    // deficit closes at that constant, exactly-matching
+                    // rate -- see startCushionRamp()'s own comment.
+                    cushionRampCushionAtStartUs - ((1.0 - RAMP_PHASE1_SPEED) * elapsed).toLong()
+                elapsed < phase1DurationUs + CUSHION_RAMP_DURATION_US -> {
+                    val phase2Elapsed = elapsed - phase1DurationUs
+                    tailUs - (tailUs * phase2Elapsed / CUSHION_RAMP_DURATION_US)
+                }
+                else -> {
+                    cushionRampStartUs = null
+                    0L
+                }
             }
         } ?: 0L
         val pts = rawPts - rampDeficitUs + (if (isVideo) videoDelayUs else audioDelayUs)
@@ -5226,7 +5518,44 @@ private class MediaPacer(
         // actual decode stall. rawPtsUs is the one basis both streams
         // always share regardless of correction, so this now measures the
         // real queued span only.
-        val excessBacklogUs = if (oldestQueuedRawPts != null) (rawPts - oldestQueuedRawPts) - cushionUs else 0L
+        //
+        // audioScheduleCorrectionUs's own current magnitude is subtracted
+        // too, same reasoning as cushionUs just above and not covered by
+        // the rawPtsUs switch itself: whichever stream is being delayed
+        // genuinely sits in this queue that much longer, by design -- a
+        // real (not spurious) addition to the queued span, not a
+        // measurement artifact, so rawPtsUs alone doesn't exclude it the
+        // way it excludes the cross-stream inflation above. Confirmed in
+        // practice (logcat34.txt): a sustained ~600ms correction, on top
+        // of ordinary jitter, was enough on its own to push this over
+        // AUTO_CATCHUP_THRESHOLD_US every 30-55s for several minutes
+        // straight -- each resulting resync dumped a burst into audioPump,
+        // whose own lingering elevated pendingCount then froze the slow
+        // corrector via pumpsCalmEnough for a long stretch afterward,
+        // compounding rather than resolving anything. abs() since either
+        // direction (audio-delay or video-delay) adds the same kind of
+        // real queued depth to whichever stream it applies to.
+        //
+        // Not granted at all while a cushion ramp is active, though --
+        // PlayerActivity's own slow corrector is frozen for that whole
+        // window (see its own avOffsetSec guard), so whatever
+        // audioScheduleCorrectionUs happens to read here is just a stale
+        // leftover from before the ramp started, not an actively-justified
+        // ongoing need; subtracting it anyway grants a second, unrelated
+        // allowance on top of the ramp's own target (which is already just
+        // cushionUs, nothing more -- a well-behaved ramp's own span never
+        // needs this at all). Confirmed in practice (logcat38.txt) as a
+        // real, severe combination: with a large cushion and a correction
+        // already near its own 1.5s cap when a ramp started, this
+        // effectively disabled the one safety net that's supposed to work
+        // regardless of avOffsetSec -- backlog grew unboundedly (into the
+        // hundreds of KB, still climbing) for the ramp's entire length
+        // with nothing to catch it, strictly worse than before either fix
+        // existed.
+        val correctionAllowanceUs = if (cushionRampStartUs != null) 0L else kotlin.math.abs(audioScheduleCorrectionUs)
+        val excessBacklogUs = if (oldestQueuedRawPts != null)
+            (rawPts - oldestQueuedRawPts) - cushionUs - correctionAllowanceUs
+        else 0L
         if (!backlogSignaled && excessBacklogUs > AUTO_CATCHUP_THRESHOLD_US) {
             backlogSignaled = true
             onBacklogExceeded()
@@ -5396,10 +5725,36 @@ private class MediaPacer(
     /**
      * Starts a decaying reduction of the deliberate cushion delay for both
      * streams, shrinking from the full cushion (effectively ~0 added delay)
-     * back to 0 (full cushion restored) over CUSHION_RAMP_DURATION_US --
-     * see submit()'s own use of cushionRampStartUs for the exact math.
+     * back to 0 (full cushion restored), in two phases -- see submit()'s
+     * own use of cushionRampStartUs/cushionRampPhase1DurationUs/
+     * cushionRampTailUs for the exact math:
      *
-     * Why this exists: PlayerActivity's control mode bypasses this class
+     * 1. A flat-speed phase, lasting however long it takes to close the
+     *    deficit down to just [tailUs] left, holding the *same* constant
+     *    rate the whole time (RAMP_PHASE1_SPEED -- see its own comment).
+     *    Replaced an earlier version that instead picked a single speed to
+     *    exactly cancel a *fixed*-duration ramp -- confirmed in practice as
+     *    needing to floor that speed for any sufficiently large cushion
+     *    (a slower speed would have been more disturbing than the
+     *    crackling it was meant to avoid), which left the fixed duration
+     *    unable to actually close the whole deficit in time, audibly
+     *    crackling anyway for exactly that case. Letting the duration
+     *    float instead (longer for a bigger cushion) while keeping the
+     *    speed itself always exactly RAMP_PHASE1_SPEED removes the
+     *    mismatch that caused that: this phase never needs flooring,
+     *    because it never asks for anything other than the floor speed to
+     *    begin with.
+     * 2. A short tail, [tailUs] (a few frames' worth, deliberately small --
+     *    see the caller) decaying to 0 over the fixed CUSHION_RAMP_DURATION_US,
+     *    the same linear-decay shape phase 1 of the original single-phase
+     *    version used, but now only ever asked to close a few frames'
+     *    worth of deficit -- small enough that the speed *that* shape
+     *    implies (CUSHION_RAMP_DURATION_US / (CUSHION_RAMP_DURATION_US +
+     *    tailUs), computed in applyAudioCushionRampSlowdown()) comfortably
+     *    stays above RAMP_PHASE1_SPEED on its own, with no flooring needed
+     *    there either, regardless of how large the overall cushion is.
+     *
+     * Why this exists at all: PlayerActivity's control mode bypasses this class
      * entirely (frames go straight to the decoders, see its own field
      * comment), so the moment it ends, offsetUs is still whatever it was
      * before control mode started -- unaffected, since nothing was ever
@@ -5425,7 +5780,18 @@ private class MediaPacer(
      * (unlike audioScheduleCorrectionUs), so it can't skew them apart from
      * each other, same principle as cushionUs itself (see class doc).
      */
-    fun startCushionRamp() {
+    fun startCushionRamp(tailUs: Long) {
+        val cushionNow = cushionUs
+        val tail = tailUs.coerceIn(0L, cushionNow)
+        cushionRampCushionAtStartUs = cushionNow
+        cushionRampTailUs = tail
+        // How long phase 1 alone takes to close (cushionNow - tail) worth
+        // of deficit at a flat RAMP_PHASE1_SPEED: that speed means content
+        // consumes (1 - RAMP_PHASE1_SPEED) wall-time-seconds of deficit per
+        // wall-time-second, so closing a given deficit takes
+        // deficit / (1 - RAMP_PHASE1_SPEED).
+        cushionRampPhase1DurationUs = ((cushionNow - tail).coerceAtLeast(0L) /
+            (1.0 - RAMP_PHASE1_SPEED)).toLong()
         cushionRampStartUs = nowUs()
     }
 
