@@ -718,7 +718,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     val step = (rawStep * correctionDampingFactor).toLong()
                     // Capped at +1.5s (audio-delay side) / -1.5s
                     // (video-delay side) -- now symmetric, deliberately
-                    // matched to the hard avOffsetSec trigger just below
+                    // matched to the hard avOffsetSec trigger just above
                     // (abs(avOffsetSec) > 1.5) rather than picked
                     // independently -- see audioScheduleCorrectionUs's own
                     // class-level comment for the full history (300ms,
@@ -2672,30 +2672,45 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // sites without needing to know which path produced it) against
         // the last one fed, regardless of which path either came through.
         var lastFedVideoBoxTimeMs: Long? = null
-        fun feedVideoToPump(bytes: ByteArray, boxTimeMs: Long) {
+        // Which of the three dispatchers fed the previous item -- see its
+        // own use in feedVideoToPump()/feedAudioToPump() just below for
+        // why. "dispatch-thread" (MediaPacer's own background thread),
+        // "drain-now" (drainAndDispatchNow(), on the demux thread), or
+        // "direct-feed" (this function's own caller, also on the demux
+        // thread). Added specifically because a plain thread ID can't
+        // distinguish "drain-now" from "direct-feed" -- both run on the
+        // same (demux) thread -- so a cross-path violation's own log line
+        // couldn't previously say which two of the three paths actually
+        // raced, only that *some* pair did.
+        var lastFedVideoSource: String? = null
+        fun feedVideoToPump(bytes: ByteArray, boxTimeMs: Long, source: String) {
             synchronized(dispatchLock) {
                 val last = lastFedVideoBoxTimeMs
                 if (last != null && boxTimeMs < last) {
                     android.util.Log.w(
                         "SlingboxPlayer",
-                        "[pacer] cross-path video order violation: boxTimeMs=$boxTimeMs < previous=$last"
+                        "[pacer] cross-path video order violation: boxTimeMs=$boxTimeMs < previous=$last (this fed by $source, previous fed by $lastFedVideoSource)"
                     )
                 }
                 lastFedVideoBoxTimeMs = boxTimeMs
+                lastFedVideoSource = source
                 videoPump?.submit(PendingFrame(bytes))
             }
         }
         var lastFedAudioBoxTimeMs: Long? = null
-        fun feedAudioToPump(bytes: ByteArray, boxTimeMs: Long) {
+        // See lastFedVideoSource's own comment just above.
+        var lastFedAudioSource: String? = null
+        fun feedAudioToPump(bytes: ByteArray, boxTimeMs: Long, source: String) {
             synchronized(dispatchLock) {
                 val last = lastFedAudioBoxTimeMs
                 if (last != null && boxTimeMs < last) {
                     android.util.Log.w(
                         "SlingboxPlayer",
-                        "[pacer] cross-path audio order violation: boxTimeMs=$boxTimeMs < previous=$last"
+                        "[pacer] cross-path audio order violation: boxTimeMs=$boxTimeMs < previous=$last (this fed by $source, previous fed by $lastFedAudioSource)"
                     )
                 }
                 lastFedAudioBoxTimeMs = boxTimeMs
+                lastFedAudioSource = source
                 submitAudioToCodec(bytes)
             }
         }
@@ -2711,8 +2726,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // retrigger itself before that recovery finishes.
             if (System.currentTimeMillis() - lastResyncAtMs > 3000) resyncRequested = true
         },
-            onVideoSubmit = { bytes, boxTimeMs -> feedVideoToPump(bytes, boxTimeMs) },
-            onAudioSubmit = { bytes, boxTimeMs -> feedAudioToPump(bytes, boxTimeMs) },
+            onVideoSubmit = { bytes, boxTimeMs, source -> feedVideoToPump(bytes, boxTimeMs, source) },
+            onAudioSubmit = { bytes, boxTimeMs, source -> feedAudioToPump(bytes, boxTimeMs, source) },
             dispatchLock = dispatchLock
         )
         mediaPacer = pacer
@@ -2916,7 +2931,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // branch is the third of three dispatchers into videoPump
                 // that all need to stay mutually exclusive and order-
                 // checked against each other, not just a plain submit().
-                feedVideoToPump(bytes, boxTimeMs)
+                feedVideoToPump(bytes, boxTimeMs, "direct-feed")
             }
         }
 
@@ -2932,7 +2947,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // submitVideoFrame's identical branch just above, plus it
                 // still gets submitAudioToCodec()'s own cap-and-trim
                 // (logcat26.txt) either way.
-                feedAudioToPump(bytes, boxTimeMs)
+                feedAudioToPump(bytes, boxTimeMs, "direct-feed")
             }
         }
 
@@ -3295,6 +3310,37 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // reference chain is untouched either way, since it never
                 // saw this fragment at all.
                 if (controlModeActive) {
+                    // Logged only when there's actually something to discard
+                    // -- added to chase a user report of very minor, visual
+                    // corruption (a frame or two) on keypresses, this being
+                    // the one place in this branch that can silently drop a
+                    // video frame. Confirmed in practice (logcat43.txt) as
+                    // the actual cause, not just a suspect: this fires on
+                    // nearly every single tap during active playback
+                    // (independent of any cushion ramp or network stall --
+                    // audio spd reads 100% just as often as it doesn't),
+                    // each time discarding a real, substantial fragment
+                    // (hundreds of bytes to several KB, not noise). How
+                    // often a tap actually lands mid-fragment, and how much
+                    // of the frame is lost when it does, both scale with
+                    // how many ~3000-byte wire fragments a single frame
+                    // spans -- i.e. with bitrate at a fixed frame rate, not
+                    // with anything resync- or ramp-related. Still the
+                    // accepted trade-off from logcat33.txt (discarding here
+                    // beats letting a late straggler reorder behind newer
+                    // content), not something this logging changes -- it's
+                    // diagnostic only, kept so the trade-off's own real cost
+                    // stays visible rather than silent.
+                    val discardedVideoBytes = videoAccum.size()
+                    val discardedAudioBytes = audioAccum.size()
+                    if (discardedVideoBytes > 0 || discardedAudioBytes > 0) {
+                        android.util.Log.d(
+                            "SlingboxPlayer",
+                            "[resync] draining: discarding mid-reassembly fragment (video=%dB, audio=%dB), audio spd=%d%%".format(
+                                discardedVideoBytes, discardedAudioBytes, currentAudioPlaybackSpeedPercent
+                            )
+                        )
+                    }
                     videoAccum.reset()
                     audioAccum.reset()
                     videoStarted = false
@@ -4157,8 +4203,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // this output somehow doesn't correspond to a tracked
                 // submission (shouldn't normally happen); just leaves
                 // lastRenderedVideoPtsMs showing its previous value rather
-                // than guessing.
-                val ptsMs = videoPtsMatcher.pop()
+                // than guessing. Also null, deliberately, for an empty
+                // (info.size == 0) output -- some decoder implementations
+                // can fire this callback with nothing actually decoded
+                // (a known, device/decoder-dependent MediaCodec quirk, more
+                // common on some hardware decoders than a software one);
+                // popping the matcher for it anyway would permanently
+                // offset it by one entry for the rest of the session,
+                // attributing every later frame's box timestamp to the
+                // wrong one -- invisible on screen (nothing new renders
+                // either way), but exactly the shape of a user report:
+                // a roughly constant, wrong, never-converging measured
+                // avOffsetSec despite playback actually being in sync,
+                // specific to switching to a hardware ("Auto") decoder on
+                // one device and not reproducible on another.
+                val ptsMs = if (info.size > 0) videoPtsMatcher.pop() else null
                 try {
                     if (videoSurfaceGone) {
                         // See videoSurfaceGone's own field comment -- the
@@ -4314,8 +4373,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
                 // Popped in decode order, same as video -- see
-                // videoPtsMatcher/audioPtsMatcher's shared field comment.
-                val ptsMs = audioPtsMatcher.pop()
+                // videoPtsMatcher/audioPtsMatcher's shared field comment,
+                // and (for why info.size == 0 is excluded here too) video's
+                // own onOutputBufferAvailable comment just above.
+                val ptsMs = if (info.size > 0) audioPtsMatcher.pop() else null
                 try {
                     val buf = mc.getOutputBuffer(index)
                     if (buf != null && info.size > 0) {
@@ -4758,9 +4819,12 @@ private class MediaPacer(
     // threaded through purely so the caller can run the same cross-path
     // dispatch-order check against a direct-fed item as against one that
     // came through this class -- see QueuedItem.boxTimeMs's own comment
-    // and PlayerActivity's feedVideoToPump()/feedAudioToPump().
-    private val onVideoSubmit: (ByteArray, Long) -> Unit,
-    private val onAudioSubmit: (ByteArray, Long) -> Unit,
+    // and PlayerActivity's feedVideoToPump()/feedAudioToPump(). The third
+    // (String) parameter identifies which of this class's own two call
+    // sites fed this particular item ("dispatch-thread" or "drain-now")
+    // -- see lastFedVideoSource's own comment in PlayerActivity for why.
+    private val onVideoSubmit: (ByteArray, Long, String) -> Unit,
+    private val onAudioSubmit: (ByteArray, Long, String) -> Unit,
     // Constructor-injected (not created here) so PlayerActivity's own
     // feedVideoToPump()/feedAudioToPump() -- the direct-feed path's own
     // dispatcher into videoPump/audioPump -- can be defined, and join this
@@ -5270,7 +5334,7 @@ private class MediaPacer(
                     lastDispatchedAudioSeq = taken.seq
                 }
                 val callStartUs = nowUs()
-                if (taken.isVideo) onVideoSubmit(taken.data, taken.boxTimeMs) else onAudioSubmit(taken.data, taken.boxTimeMs)
+                if (taken.isVideo) onVideoSubmit(taken.data, taken.boxTimeMs, "dispatch-thread") else onAudioSubmit(taken.data, taken.boxTimeMs, "dispatch-thread")
                 lastDispatchCallUs = nowUs() - callStartUs
                 // Logged directly (not just via the late-dispatch check
                 // above) so a stall shows up even if the cushion absorbed
@@ -5423,7 +5487,37 @@ private class MediaPacer(
                 }
             }
         } ?: 0L
-        val pts = rawPts - rampDeficitUs + (if (isVideo) videoDelayUs else audioDelayUs)
+        // How much of the ramp has actually completed so far -- 0.0 right
+        // at the start (rampDeficitUs == the full cushion), 1.0 once it's
+        // finished (rampDeficitUs == 0, or no ramp running at all right
+        // now). videoDelayUs/audioDelayUs are scaled by this before being
+        // added to pts below, for the same reason rampDeficitUs itself
+        // exists: audioScheduleCorrectionUs keeps being computed and
+        // potentially growing *during* control mode too (it's a
+        // PlayerActivity-side field this class has no say over), even
+        // though control mode's own direct-feed bypass means it has zero
+        // effect on anything while that's active -- entirely dormant, not
+        // suspended. The moment the ramp starts and submit() starts being
+        // called again, that dormant correction would otherwise apply at
+        // its full, current (possibly large) value immediately, on the
+        // very first item -- stacking an un-ramped delay on top of a
+        // cushion that's deliberately starting near zero. Confirmed in
+        // practice (logcat43.txt) as a real, multi-second video freeze
+        // right after control mode ended: corr had drifted to -1.23s
+        // beforehand (dormant the whole time control mode was active), and
+        // that full 1.23s of extra video delay landed on the very first
+        // post-ramp item regardless of rampDeficitUs correctly starting
+        // near zero. Scaling both delays by the same progress fraction the
+        // cushion itself uses means a large dormant correction gets
+        // reintroduced gradually alongside the cushion, instead of
+        // reappearing in full the instant pacing resumes.
+        val rampProgress = if (cushionRampCushionAtStartUs > 0) {
+            (1.0 - rampDeficitUs.toDouble() / cushionRampCushionAtStartUs).coerceIn(0.0, 1.0)
+        } else {
+            1.0
+        }
+        val pts = rawPts - rampDeficitUs +
+            (if (isVideo) (videoDelayUs * rampProgress).toLong() else (audioDelayUs * rampProgress).toLong())
         // See MAX_SCHEDULE_AHEAD_US's own comment: a source that can
         // deliver data faster than real time (e.g. a static file served
         // over plain HTTP, unlike a live box, which can never outrun its
@@ -5601,11 +5695,34 @@ private class MediaPacer(
         // to do unconditionally here, unlike rebaseOffset()/the dispatch
         // thread's own deferred rebase (see lastSubmittedAudioPtsUs's own
         // field comment for why those don't do this): every caller of
-        // reset() (restartVideoForFormatChange(), pauseVideoForSettings())
-        // runs on the demux thread, the same single thread submit() does,
-        // so there's no concurrent writer this could race.
+        // reset() (restartVideoForFormatChange(), pauseVideoForSettings(),
+        // restartAudioCodec()) runs on the demux thread, the same single
+        // thread submit() does, so there's no concurrent writer this could
+        // race.
         lastSubmittedAudioPtsUs = Long.MIN_VALUE
         lastSubmittedVideoPtsUs = Long.MIN_VALUE
+        // Also invalidates the *dispatch*-side comparison basis, not just
+        // the submit-side floors just above -- confirmed in practice
+        // (logcat44.txt) as a real, false-positive source otherwise: once
+        // offsetUs gets a fresh anchor (and, if a cushion ramp happens to
+        // already be running independently of this reset, its own
+        // near-the-full-cushion rampDeficitUs on top), the first items
+        // dispatched afterward legitimately land at a completely
+        // different-scale pts than whatever was dispatched moments earlier
+        // under the OLD anchor -- comparing against these stale values
+        // (last updated before the reset) then reports a "dispatch order
+        // violation" that isn't a real reordering at all, just two
+        // incomparable eras of pts sitting next to each other. Synchronized
+        // against dispatchLock since, unlike lastSubmittedXxxPtsUs just
+        // above (read/written only by submit(), the same demux thread
+        // reset() itself always runs on -- see its own comment), these are
+        // also written by the dispatch thread's own take-and-dispatch step.
+        synchronized(dispatchLock) {
+            lastDispatchedAudioPtsUs = null
+            lastDispatchedVideoPtsUs = null
+            lastDispatchedAudioSeq = null
+            lastDispatchedVideoSeq = null
+        }
         // No longer zeroes audioScheduleCorrectionUs here (used to, on the
         // reasoning that a resync's own cause could be exactly what the
         // correction was reacting to, so it should start over cleanly
@@ -5944,7 +6061,7 @@ private class MediaPacer(
                     lastDispatchedAudioPtsUs = f.ptsUs
                     lastDispatchedAudioSeq = f.seq
                 }
-                if (f.isVideo) onVideoSubmit(f.data, f.boxTimeMs) else onAudioSubmit(f.data, f.boxTimeMs)
+                if (f.isVideo) onVideoSubmit(f.data, f.boxTimeMs, "drain-now") else onAudioSubmit(f.data, f.boxTimeMs, "drain-now")
             }
         }
     }
