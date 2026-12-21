@@ -195,6 +195,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // active* fields below.
     @Volatile private var cachedSps: ByteArray? = null
     @Volatile private var cachedPps: ByteArray? = null
+    // The most recent key frame's own slice data (SPS/PPS already stripped,
+    // same form as handleCompleteVideoFrame's own "toSend"), refreshed on
+    // every key frame seen during normal playback -- unlike cachedSps/
+    // cachedPps above, which only ever get set once, at cold start. Fed to
+    // the decoder immediately on a FAST Settings-resume, right after the
+    // CSD, so it has an actual, self-contained reference picture to decode
+    // against from the very first delta frame onward, instead of the
+    // "whatever arrives next, with no reference at all" gap that otherwise
+    // exists until the next real key frame arrives over the wire. The user's
+    // own idea (confirmed worth trying after logcat50/51/52.txt's "no
+    // reference -> zero output for 11 real seconds" finding on one device):
+    // showing a real, if briefly stale, picture beats a black/grey/green
+    // screen, and giving even a cheap/quirky hardware decoder a genuine
+    // reference from the start is more likely to avoid whatever's making it
+    // refuse to produce output at all for an unreferenced delta frame.
+    @Volatile private var cachedKeyFrameBytes: ByteArray? = null
     // The box-affecting stream parameters as they were the last time
     // SET_VIDEO_PARAMETERS was actually sent for this session -- compared
     // against the active box after Settings closes to decide whether
@@ -2439,6 +2455,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         currentAudioPlaybackSpeedPercent = 100
         cachedSps = null
         cachedPps = null
+        cachedKeyFrameBytes = null
         // Stale values from a previous session shouldn't leak into a brand
         // new one -- e.g. if that session died while Settings happened to
         // be open, this could otherwise still be set when this fresh
@@ -2803,6 +2820,34 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         var videoStarted = false
         var requireKeyFrameToStart = true
         var videoCodecReady = false
+        // Diagnostic only -- see resumeVideoForSettings()'s own entry log.
+        var resumeVideoForSettingsCallCount = 0
+        // True once a key frame has been fed to the *current* codec instance
+        // since it was last (re)started -- i.e. since the decoder last had a
+        // guaranteed-valid reference picture to decode against. Starts true
+        // because the ordinary cold-start/doResync() paths both already
+        // require a real key frame before ever calling submitVideoFrame at
+        // all (see handleCompleteVideoFrame's own videoCodecReady gate and
+        // dropToLatestKeyFrameIfBuffered()), so there's nothing to guard
+        // there. Set false only by resumeVideoForSettings()'s FAST path,
+        // which deliberately feeds whatever arrives next -- delta frame or
+        // key frame alike -- with no reference of its own yet (see its own
+        // comment). Confirmed in practice (logcat50/51/52.txt) as more than
+        // just "visibly corrupted for a few frames" on at least one real
+        // device: a delta frame decoded with no reference there produces NO
+        // output callback AT ALL, not a corrupted one, for as long as it
+        // takes a genuine key frame to arrive (observed once: 11 real
+        // seconds) -- yet submitVideoFrame()'s own videoPtsMatcher.push()
+        // still runs unconditionally for every one of those frames, so by
+        // the time a real output finally does arrive, the matcher is
+        // carrying a long backlog of pushes with no matching pops. Its pop()
+        // then keeps handing out that backlog's own stale, real (not
+        // fabricated) entries one at a time for every subsequent genuinely-
+        // current frame, for as long as it takes to drain -- which is
+        // exactly the "visually/audibly in sync, but avOffsetSec reads a
+        // huge, slowly-recovering number" report this field exists to fix.
+        // See submitVideoFrame()'s own use of this flag for the fix itself.
+        var sawDecodableReferenceSinceCodecStart = true
         // True for the whole window between pauseVideoForSettings() and
         // resumeVideoForSettings() -- distinct from videoCodecReady/
         // requireKeyFrameToStart, which a real keyframe arriving during
@@ -2921,6 +2966,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // frame's own reassembly can span long enough that even the
         // per-packet snapshot isn't late enough to catch every case.
         fun submitVideoFrame(bytes: ByteArray, isKeyFrame: Boolean, boxTimeMs: Long, controlModeActiveAtStart: Boolean) {
+            // See sawDecodableReferenceSinceCodecStart's own field comment.
+            // Every frame fed to the decoder before this one was fed with no
+            // guaranteed reference picture, so on a device where that
+            // produces no output callback at all (confirmed in practice),
+            // none of their own videoPtsMatcher pushes below will ever be
+            // popped -- left in place, this frame's (the first genuinely
+            // decodable one's) own eventual real output would instead pop
+            // whichever of those stale entries happens to be oldest, not its
+            // own. Dropping them now, right before this frame's own push,
+            // is safe here specifically because nothing pushed so far has
+            // been popped yet either (that's the whole problem) -- there's
+            // no in-flight, already-dispatched item this could get out of
+            // step with the way a mid-backlog clear elsewhere in this file
+            // could. On a device where delta-without-reference decoding
+            // instead produces the "visibly corrupted output for a few
+            // frames" this app's other comments anticipated, this clears an
+            // already near-empty (or empty) queue -- a one-time, bounded,
+            // self-correcting misattribution of at most those few frames,
+            // not a lasting regression.
+            if (isKeyFrame && !sawDecodableReferenceSinceCodecStart) {
+                videoPtsMatcher.clear()
+                sawDecodableReferenceSinceCodecStart = true
+            }
             // Pushed regardless of pacing, so videoPtsMatcher stays correct
             // either way -- see debugTick's measured A/V offset.
             videoPtsMatcher.push(boxTimeMs)
@@ -2986,7 +3054,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // change, which goes through the PARAMS_CHANGED path instead).
             cachedSps = sps
             cachedPps = pps
-            setupVideoCodec(vWidth, vHeight, s.videoDecoder, s.lowLatencyHint)
+            setupVideoCodec(vWidth, vHeight, s.videoDecoder, s.lowLatencyHint, "initVideoCodecFromFirstFrame")
             videoCodec!!.start()
             videoCodecReady = true
             // Not "noVideoImage.visibility = GONE" here -- codec.start()
@@ -3003,6 +3071,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         fun handleCompleteVideoFrame(frameBytes: ByteArray, boxTimeMs: Long, controlModeActiveAtStart: Boolean) {
             val splitNals = splitAnnexBNals(frameBytes)
             val isKeyFrame = splitNals.any { it.first == 5 }
+            // Diagnostic (logcat50.txt): avOffsetSec's own two inputs were
+            // already shown (via onOutputBufferAvailable's own "recovered"
+            // log) to genuinely disagree by ~9s at the source the moment
+            // video next renders after a FAST Settings relaunch -- so the
+            // open question moved one level up the pipe: is a complete
+            // video frame (this function) simply not reaching here at all
+            // during that gap (a reassembly/arrival problem), or is it
+            // arriving fine here but getting stuck somewhere further down
+            // (pacer scheduling, CodecInputPump)? Logging every call while
+            // still waiting for that first post-gap render (the same
+            // lastRenderedVideoPtsMs<0 condition the other diagnostic
+            // watches) answers that directly, self-limiting to exactly the
+            // window in question.
+            if (lastRenderedVideoPtsMs < 0) {
+                android.util.Log.d(
+                    "SlingboxPlayer",
+                    "[video] handleCompleteVideoFrame: boxTimeMs=%d isKeyFrame=%b size=%dB videoCodecReady=%b".format(
+                        boxTimeMs, isKeyFrame, frameBytes.size, videoCodecReady
+                    )
+                )
+            }
             if (!videoCodecReady) {
                 // Only an actual key frame can carry SPS/PPS at all (that's
                 // an H.264 structural fact, not a quirk of this box) -- a
@@ -3018,6 +3107,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // be the exact "parameter set appears mid-stream" case the
             // stripping exists to avoid.
             val toSend = buildAnnexB(splitNals, excludeTypes = setOf(7, 8))
+            // See cachedKeyFrameBytes's own field comment. Refreshed here,
+            // not just once at cold start like cachedSps/cachedPps -- the
+            // whole point is feeding resumeVideoForSettings() the *most
+            // recent* reference available, not the session's first one.
+            if (isKeyFrame && toSend.isNotEmpty()) cachedKeyFrameBytes = toSend
             if (toSend.isNotEmpty()) submitVideoFrame(toSend, isKeyFrame, boxTimeMs, controlModeActiveAtStart)
         }
 
@@ -3578,6 +3672,28 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         //   session would, since the box may now be sending a different
         //   resolution.
         fun resumeVideoForSettings(mode: VideoResumeMode) {
+            // Diagnostic (logcat49.txt): a real, non-audible, measurement-only
+            // avOffsetSec blowup (growing past 10s while vPending/aPending
+            // stayed near 0 and the user confirmed actual audible A/V sync
+            // stayed within a second) was traced to starting right after a
+            // "nothing changed" Settings round-trip on a third device --
+            // distinct from both the already-documented "decoder gets stuck"
+            // FAST-relaunch failure mode and the unrelated released-surface
+            // race seen on a different device in the same logcat. Logging
+            // this function's own entry (mode, and how many times it's
+            // actually run this session) catches a repeat/overlapping call
+            // outright; activeBufferFrames/the resulting cushion duration is
+            // logged too, to settle by inspection whether a jump like
+            // "10.6s" is simply this session's own configured buffer depth
+            // (not a bug at all) or something else entirely.
+            resumeVideoForSettingsCallCount++
+            android.util.Log.d(
+                "SlingboxPlayer",
+                "[video] resumeVideoForSettings(#%d) called, mode=%s, activeBufferFrames=%d, activeFrameRate=%d (cushion~%.2fs)".format(
+                    resumeVideoForSettingsCallCount, mode, activeBufferFrames, activeFrameRate,
+                    activeBufferFrames.coerceAtLeast(0).toDouble() / activeFrameRate.coerceAtLeast(1)
+                )
+            )
             // Buffer size (bufferFrames) is a purely local/global setting,
             // never sent to the box, so it was never part of
             // onActivityResult's own "did anything stream-affecting
@@ -3717,11 +3833,47 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // expected, leaving video frozen for the rest of the
                     // session (see AppSettings.Snapshot's own comment).
                     if (sps != null && pps != null && fresh.fastVideoRelaunchEnabled) {
-                        setupVideoCodec(vWidth, vHeight, fresh.videoDecoder, fresh.lowLatencyHint)
+                        setupVideoCodec(vWidth, vHeight, fresh.videoDecoder, fresh.lowLatencyHint, "resumeVideoForSettings(FAST)")
                         videoCodec!!.start()
                         videoCodecReady = true
                         val csd = byteArrayOf(0, 0, 0, 1) + sps + byteArrayOf(0, 0, 0, 1) + pps
                         videoPump?.submit(PendingFrame(csd, MediaCodec.BUFFER_FLAG_CODEC_CONFIG))
+                        // See cachedKeyFrameBytes's own field comment. Fed
+                        // straight to videoPump, same as the CSD just above
+                        // -- not through submitVideoFrame()/the pacer, since
+                        // there's nothing to pace against yet and no real
+                        // boxTimeMs of its own to anchor offsetUs with (see
+                        // MediaPacer.submit()). videoPtsMatcher still gets a
+                        // push for it, though, using PtsMatcher's -1
+                        // sentinel rather than a real boxTimeMs -- this
+                        // frame genuinely will produce a real output
+                        // callback (it's a real, self-contained key frame,
+                        // not config-only data like the CSD above, which
+                        // normally produces none at all), and without a
+                        // matching push here that output would instead pop
+                        // whatever real entry the *next* (actually current)
+                        // frame pushes, shifting every later pairing by one
+                        // -- the exact bug this whole investigation just
+                        // fixed, reintroduced by this new path if left out.
+                        // onOutputBufferAvailable's own check for this
+                        // sentinel is what keeps this one frame from
+                        // manufacturing a bogus avOffsetSec reading of its
+                        // own despite being real, decodable content.
+                        val keyFrame = cachedKeyFrameBytes
+                        if (keyFrame != null) {
+                            videoPtsMatcher.push(-1L)
+                            videoPump?.submit(PendingFrame(keyFrame))
+                        }
+                        // See sawDecodableReferenceSinceCodecStart's own
+                        // field comment. A successfully-cached key frame
+                        // just above gives this fresh codec instance a real
+                        // reference picture immediately, same as any other
+                        // key frame would -- no need to wait for one to
+                        // arrive over the wire first. Without one cached
+                        // (e.g. Settings opened before this session ever
+                        // decoded a single key frame), falls back to the
+                        // old "no reference yet" tolerance.
+                        sawDecodableReferenceSinceCodecStart = keyFrame != null
                         // videoStarted deliberately left false here (was
                         // `true`) -- requireKeyFrameToStart=false already
                         // lets the very next genuine frame-start entry (the
@@ -4154,8 +4306,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun setupVideoCodec(
-        width: Int, height: Int, decoderMode: String, lowLatencyHint: Boolean
+        width: Int, height: Int, decoderMode: String, lowLatencyHint: Boolean, caller: String
     ) {
+        // Diagnostic (logcat48.txt): a real, device-specific second video
+        // codec teardown+reconfigure was confirmed (at the MediaCodec/ACodec
+        // framework log level) to have happened mid-session on one
+        // particular phone that apparently used to play fine on an older
+        // version of this app -- but none of this app's own known,
+        // explicitly-logged restart paths (Settings resume, format-restart,
+        // audio-stuck watchdog) had fired, so there was no way to tell which
+        // of the three call sites below (or the low-latency-retry's own
+        // recursive call) was actually responsible. Logging the caller right
+        // at entry, unconditionally, settles that the next time this
+        // recurs -- this is cheap enough to leave in permanently rather than
+        // strip out once answered.
+        android.util.Log.d("SlingboxPlayer", "[video] setupVideoCodec called by $caller (lowLatencyHint=$lowLatencyHint)")
         val codec = createVideoDecoder(decoderMode)
         lastVideoDecoderName = codec.name
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
@@ -4217,6 +4382,27 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // avOffsetSec despite playback actually being in sync,
                 // specific to switching to a hardware ("Auto") decoder on
                 // one device and not reproducible on another.
+                // Diagnostic (logcat51.txt): handleCompleteVideoFrame's own
+                // log already proved real frames keep arriving and
+                // submitting normally, with correct, current box
+                // timestamps, throughout the exact window where
+                // lastRenderedVideoPtsMs stays stuck invalid -- so the
+                // remaining open question is specifically here: is this
+                // callback not firing at all during that window (a decoder/
+                // surface stall), firing but consistently empty (info.size
+                // == 0, skipped by the guard just below -- in which case
+                // videoPtsMatcher's pushes keep outpacing its pops, and the
+                // eventual first non-empty output pops a stale backlog
+                // entry rather than its own), or firing non-empty but still
+                // somehow mismatched? Logging every call here, gated the
+                // same way as that other diagnostic, distinguishes all
+                // three directly.
+                if (lastRenderedVideoPtsMs < 0) {
+                    android.util.Log.d(
+                        "SlingboxPlayer",
+                        "[video] onOutputBufferAvailable: size=%dB willPop=%b".format(info.size, info.size > 0)
+                    )
+                }
                 val ptsMs = if (info.size > 0) videoPtsMatcher.pop() else null
                 try {
                     if (videoSurfaceGone) {
@@ -4234,7 +4420,57 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         mc.releaseOutputBuffer(index, false)
                     } else {
                         mc.releaseOutputBuffer(index, true)
-                        if (ptsMs != null) lastRenderedVideoPtsMs = ptsMs
+                        // ptsMs == -1 (PtsMatcher's own sentinel, pushed
+                        // only for resumeVideoForSettings()'s synthetic
+                        // re-fed key frame -- see cachedKeyFrameBytes's own
+                        // field comment) still releases/renders normally
+                        // just above, but is deliberately excluded here: its
+                        // real box timestamp is however stale this cached
+                        // frame already was when Settings opened, not
+                        // "right now", so treating it as a fresh
+                        // lastRenderedVideoPtsMs reading would manufacture
+                        // exactly the kind of bogus avOffsetSec blip this
+                        // whole investigation was chasing -- for one frame
+                        // instead of an 11-second backlog, but still wrong
+                        // for no reason, when simply leaving
+                        // lastRenderedVideoPtsMs at its prior value (same as
+                        // the "doesn't correspond to a tracked submission"
+                        // case below) costs nothing: the very next, genuine
+                        // frame corrects it within one real frame interval
+                        // either way.
+                        if (ptsMs != null && ptsMs >= 0) {
+                            // Diagnostic (logcat49.txt): logs the exact
+                            // moment avOffsetSec's own videoPtsMs input
+                            // recovers from "invalid" (-1, set whenever this
+                            // is reset -- see lastRenderedVideoPtsMs's own
+                            // field comment) back to a real value, alongside
+                            // where audioPositionTracker says audio is RIGHT
+                            // NOW -- the two numbers debugTick's own
+                            // avOffsetSec subtracts moments later. Comparing
+                            // them here, at the source, settles whether a
+                            // bogus reading traces to this video timestamp
+                            // itself already being wrong/stale at the moment
+                            // it first becomes valid again, rather than to
+                            // anything downstream.
+                            if (lastRenderedVideoPtsMs < 0) {
+                                val track = audioTrack
+                                val rate = audioSampleRateForTimestamp
+                                val audioNowMs: Double? = if (track != null && rate > 0) {
+                                    val ts = android.media.AudioTimestamp()
+                                    if (track.getTimestamp(ts)) {
+                                        val est = audioPositionTracker.estimatePtsAtFrame(ts.framePosition, rate)
+                                        est?.plus((System.nanoTime() - ts.nanoTime) / 1_000_000.0)
+                                    } else null
+                                } else null
+                                android.util.Log.d(
+                                    "SlingboxPlayer",
+                                    "[video] lastRenderedVideoPtsMs recovered: videoPtsMs=%d audioNowMs=%s".format(
+                                        ptsMs, audioNowMs?.let { "%.1f".format(it) } ?: "n/a"
+                                    )
+                                )
+                            }
+                            lastRenderedVideoPtsMs = ptsMs
+                        }
                         if (!firstVideoFrameRendered) {
                             firstVideoFrameRendered = true
                             runOnUiThread { noVideoImage.visibility = android.view.View.GONE; syncStatusVisibility() }
@@ -4254,7 +4490,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             codec.configure(format, surfaceView.holder.surface, null, 0)
         } catch (e: Exception) {
             try { codec.release() } catch (_: Exception) {}
-            if (lowLatencyHint) {
+            // A released surface (confirmed in practice via logcat49.txt --
+            // "IllegalArgumentException: The surface has been released",
+            // from resumeVideoForSettings' own FAST path racing a surface
+            // that hadn't actually finished being recreated yet) fails
+            // configure() regardless of the low-latency hint, so retrying
+            // without it would just hit the exact same exception again --
+            // and blaming "low-latency mode" for a surface problem is
+            // actively misleading when read back later. Checked by message
+            // content, not exception type, since IllegalArgumentException
+            // alone is also what a genuinely unsupported MediaFormat key
+            // throws.
+            val surfaceGone = e is IllegalArgumentException &&
+                e.message?.contains("surface", ignoreCase = true) == true
+            if (lowLatencyHint && !surfaceGone) {
                 // KEY_LOW_LATENCY is just a hint, but support for it is
                 // decoder-dependent -- confirmed on Waydroid's software
                 // OMX.google.h264.decoder, which rejects it outright with
@@ -4264,8 +4513,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // setting manually; a real hardware decoder that does
                 // support it is unaffected, since this path never runs then.
                 status("Decoder rejected low-latency mode ($e); retrying without it")
-                setupVideoCodec(width, height, decoderMode, false)
+                setupVideoCodec(width, height, decoderMode, false, "$caller (low-latency retry)")
                 return
+            }
+            if (surfaceGone) {
+                status("Video surface was released before the decoder could use it ($e)")
             }
             throw e
         }
@@ -5414,6 +5666,22 @@ private class MediaPacer(
         if (offset == null) {
             offset = nowUs() + cushionUs - boxTimeMs * 1000
             offsetUs = offset
+            // Diagnostic (logcat49.txt): a measurement-only avOffsetSec
+            // blowup (growing past 10s with no real backlog -- vPending/
+            // aPending both near 0 the whole time -- and confirmed by the
+            // user as NOT audible) was seen starting right after a Settings
+            // round-trip on one device. Whichever stream happens to submit
+            // first after any reset/rebase is the one that anchors this
+            // offset for BOTH streams from here on -- logging which one it
+            // was, and its own boxTimeMs, settles whether that anchor choice
+            // itself is where the two streams' measured positions actually
+            // diverge.
+            android.util.Log.d(
+                "SlingboxPlayer",
+                "[pacer] offsetUs anchored fresh by %s: boxTimeMs=%d cushionUs=%d -> offset=%d".format(
+                    if (isVideo) "video" else "audio", boxTimeMs, cushionUs, offset
+                )
+            )
         }
         var rawPts = boxTimeMs * 1000 + offset
         // Defensive clamp: an item landing already wildly overdue under the
