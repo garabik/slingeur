@@ -152,6 +152,17 @@ data class SlingboxProfile(
  * the new values on the next connect.
  */
 object AppSettings {
+    // Three-way replacement for the old plain on/off "Pace video to real
+    // time" setting -- see Snapshot.controllingMode's own field comment for
+    // what each value actually does, and PlayerActivity's
+    // activePacingEnabled/activeControllingMode/enterOrExtendControlMode()
+    // for where they're applied. Plain string constants, not a dedicated
+    // enum/object, matching aspectRatio/videoDecoder's own existing style
+    // here.
+    const val CONTROLLING_MODE_ALWAYS = "always"
+    const val CONTROLLING_MODE_ON_INTERACTION = "on_interaction"
+    const val CONTROLLING_MODE_NEVER = "never"
+
     private const val PREFS_NAME = "slingbox_settings"
 
     private const val KEY_BOXES_JSON = "boxesJson"
@@ -173,7 +184,7 @@ object AppSettings {
     private const val KEY_SLINGBOX_TYPE = "slingboxType"
     private const val KEY_ASPECT_RATIO = "aspectRatio" // "16:9" or "4:3"
     private const val KEY_VIDEO_DECODER = "videoDecoder" // "auto", "hardware", or "software"
-    private const val KEY_PACING_ENABLED = "pacingEnabled"
+    private const val KEY_CONTROLLING_MODE = "controllingMode"
     private const val KEY_BUFFER_FRAMES = "bufferFrames"
     private const val KEY_LOW_LATENCY_HINT = "lowLatencyHint"
     private const val KEY_FULLSCREEN_ENABLED = "fullscreenEnabled"
@@ -181,6 +192,7 @@ object AppSettings {
     private const val KEY_DISPLAY_TIME_ENABLED = "displayTimeEnabled"
     private const val KEY_KEEP_SCREEN_ON_ENABLED = "keepScreenOnEnabled"
     private const val KEY_FAST_VIDEO_RELAUNCH_ENABLED = "fastVideoRelaunchEnabled"
+    private const val KEY_DETAILED_LOGS_ENABLED = "detailedLogsEnabled"
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -201,7 +213,18 @@ object AppSettings {
         val localFileUri: String?,
         val aspectRatio: String,
         val videoDecoder: String,
-        val pacingEnabled: Boolean,
+        // One of CONTROLLING_MODE_ALWAYS/CONTROLLING_MODE_ON_INTERACTION/
+        // CONTROLLING_MODE_NEVER above. Replaces the old plain on/off "Pace
+        // video to real time" checkbox: ALWAYS is that setting unchecked
+        // (pacing permanently off, equivalent to being "in control mode"
+        // the whole session), ON_INTERACTION is it checked PLUS the
+        // existing tap/keypress-triggered temporary bypass (the long-
+        // standing default behavior, unchanged), and NEVER is it checked
+        // with that temporary bypass disabled entirely -- a tap/keypress
+        // still sends its IR code as always, but never triggers a resync
+        // or bypasses pacing, so normal paced playback just continues
+        // undisturbed through it.
+        val controllingMode: String,
         // Deliberate playback-cushion depth, in frames, used only while
         // pacingEnabled -- see VideoPacer's own field comment.
         val bufferFrames: Int,
@@ -231,7 +254,13 @@ object AppSettings {
         // key frame instead (the same path used when nothing was cached
         // yet), at the cost of a few extra seconds of black screen after
         // closing Settings.
-        val fastVideoRelaunchEnabled: Boolean
+        val fastVideoRelaunchEnabled: Boolean,
+        // "Detailed logcat logs" -- see PlayerActivity.detailedLogsEnabled's
+        // own field comment for exactly what this gates. Off by default:
+        // the gated call sites are high-volume (some per-tick, some
+        // per-frame) and were added chasing specific, already-resolved
+        // device bugs, not something worth capturing by default.
+        val detailedLogsEnabled: Boolean
     )
 
     fun load(context: Context): Snapshot {
@@ -252,14 +281,15 @@ object AppSettings {
             localFileUri = box?.localFileUri,
             aspectRatio = p.getString(KEY_ASPECT_RATIO, "16:9") ?: "16:9",
             videoDecoder = p.getString(KEY_VIDEO_DECODER, "auto") ?: "auto",
-            pacingEnabled = p.getBoolean(KEY_PACING_ENABLED, true),
+            controllingMode = p.getString(KEY_CONTROLLING_MODE, CONTROLLING_MODE_ON_INTERACTION) ?: CONTROLLING_MODE_ON_INTERACTION,
             bufferFrames = p.getInt(KEY_BUFFER_FRAMES, 2),
             lowLatencyHint = p.getBoolean(KEY_LOW_LATENCY_HINT, true),
             fullscreenEnabled = p.getBoolean(KEY_FULLSCREEN_ENABLED, true),
             debugMessagesEnabled = p.getBoolean(KEY_DEBUG_MESSAGES_ENABLED, false),
             displayTimeEnabled = p.getBoolean(KEY_DISPLAY_TIME_ENABLED, true),
             keepScreenOnEnabled = p.getBoolean(KEY_KEEP_SCREEN_ON_ENABLED, true),
-            fastVideoRelaunchEnabled = p.getBoolean(KEY_FAST_VIDEO_RELAUNCH_ENABLED, false)
+            fastVideoRelaunchEnabled = p.getBoolean(KEY_FAST_VIDEO_RELAUNCH_ENABLED, false),
+            detailedLogsEnabled = p.getBoolean(KEY_DETAILED_LOGS_ENABLED, false)
         )
     }
 
@@ -272,7 +302,7 @@ object AppSettings {
         prefs(context).edit()
             .putString(KEY_ASPECT_RATIO, s.aspectRatio)
             .putString(KEY_VIDEO_DECODER, s.videoDecoder)
-            .putBoolean(KEY_PACING_ENABLED, s.pacingEnabled)
+            .putString(KEY_CONTROLLING_MODE, s.controllingMode)
             .putInt(KEY_BUFFER_FRAMES, s.bufferFrames)
             .putBoolean(KEY_LOW_LATENCY_HINT, s.lowLatencyHint)
             .putBoolean(KEY_FULLSCREEN_ENABLED, s.fullscreenEnabled)
@@ -280,6 +310,7 @@ object AppSettings {
             .putBoolean(KEY_DISPLAY_TIME_ENABLED, s.displayTimeEnabled)
             .putBoolean(KEY_KEEP_SCREEN_ON_ENABLED, s.keepScreenOnEnabled)
             .putBoolean(KEY_FAST_VIDEO_RELAUNCH_ENABLED, s.fastVideoRelaunchEnabled)
+            .putBoolean(KEY_DETAILED_LOGS_ENABLED, s.detailedLogsEnabled)
             .apply()
     }
 

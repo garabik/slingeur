@@ -3,19 +3,23 @@
      (Settings/Aspect/Relogin/Quit): deliberately square-ish (a small
      corner radius, not the pill shape ir_button_bg*.xml uses for the IR
      remote keys), so these read as a visually distinct class of button at
-     a glance, not just a different tint of the same remote-key shape. -->
+     a glance, not just a different tint of the same remote-key shape. No
+     outline in the default state (was visually distracting over video,
+     same reasoning as ir_button_bg.xml); D-pad/TV remote focus still gets
+     one, for the same reason that one does. Fill is a lighter gray, not
+     black, in both states, same reasoning as ir_button_bg.xml's identical
+     change. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape android:shape="rectangle">
-            <solid android:color="#60000000" />
+            <solid android:color="#70505050" />
             <stroke android:width="4dp" android:color="#FFFFFFFF" />
             <corners android:radius="4dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="#40000000" />
-            <stroke android:width="2dp" android:color="#80AAAAAA" />
+            <solid android:color="#50505050" />
             <corners android:radius="4dp" />
         </shape>
     </item>

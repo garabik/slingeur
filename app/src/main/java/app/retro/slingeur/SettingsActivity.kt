@@ -33,11 +33,15 @@ class SettingsActivity : Activity() {
     private lateinit var decoderHardware: RadioButton
     private lateinit var decoderSoftware: RadioButton
     private lateinit var decoderLegacyOmx: RadioButton
-    private lateinit var pacingCheck: CheckBox
+    private lateinit var controllingModeGroup: RadioGroup
+    private lateinit var controllingAlways: RadioButton
+    private lateinit var controllingOnInteraction: RadioButton
+    private lateinit var controllingNever: RadioButton
     private lateinit var bufferFramesEdit: EditText
     private lateinit var lowLatencyCheck: CheckBox
     private lateinit var fullscreenCheck: CheckBox
     private lateinit var debugMessagesCheck: CheckBox
+    private lateinit var detailedLogsCheck: CheckBox
     private lateinit var displayTimeCheck: CheckBox
     private lateinit var keepScreenOnCheck: CheckBox
     private lateinit var fastVideoRelaunchCheck: CheckBox
@@ -67,11 +71,15 @@ class SettingsActivity : Activity() {
         decoderHardware = findViewById(R.id.decoderHardware)
         decoderSoftware = findViewById(R.id.decoderSoftware)
         decoderLegacyOmx = findViewById(R.id.decoderLegacyOmx)
-        pacingCheck = findViewById(R.id.pacingCheck)
+        controllingModeGroup = findViewById(R.id.controllingModeGroup)
+        controllingAlways = findViewById(R.id.controllingAlways)
+        controllingOnInteraction = findViewById(R.id.controllingOnInteraction)
+        controllingNever = findViewById(R.id.controllingNever)
         bufferFramesEdit = findViewById(R.id.bufferFramesEdit)
         lowLatencyCheck = findViewById(R.id.lowLatencyCheck)
         fullscreenCheck = findViewById(R.id.fullscreenCheck)
         debugMessagesCheck = findViewById(R.id.debugMessagesCheck)
+        detailedLogsCheck = findViewById(R.id.detailedLogsCheck)
         displayTimeCheck = findViewById(R.id.displayTimeCheck)
         keepScreenOnCheck = findViewById(R.id.keepScreenOnCheck)
         fastVideoRelaunchCheck = findViewById(R.id.fastVideoRelaunchCheck)
@@ -95,11 +103,16 @@ class SettingsActivity : Activity() {
             "legacy" -> decoderLegacyOmx.isChecked = true
             else -> decoderAuto.isChecked = true
         }
-        pacingCheck.isChecked = s.pacingEnabled
+        when (s.controllingMode) {
+            AppSettings.CONTROLLING_MODE_ALWAYS -> controllingAlways.isChecked = true
+            AppSettings.CONTROLLING_MODE_NEVER -> controllingNever.isChecked = true
+            else -> controllingOnInteraction.isChecked = true
+        }
         bufferFramesEdit.setText(s.bufferFrames.toString())
         lowLatencyCheck.isChecked = s.lowLatencyHint
         fullscreenCheck.isChecked = s.fullscreenEnabled
         debugMessagesCheck.isChecked = s.debugMessagesEnabled
+        detailedLogsCheck.isChecked = s.detailedLogsEnabled
         displayTimeCheck.isChecked = s.displayTimeEnabled
         keepScreenOnCheck.isChecked = s.keepScreenOnEnabled
         fastVideoRelaunchCheck.isChecked = s.fastVideoRelaunchEnabled
@@ -156,14 +169,19 @@ class SettingsActivity : Activity() {
                 R.id.decoderLegacyOmx -> "legacy"
                 else -> "auto"
             },
-            pacingEnabled = pacingCheck.isChecked,
+            controllingMode = when (controllingModeGroup.checkedRadioButtonId) {
+                R.id.controllingAlways -> AppSettings.CONTROLLING_MODE_ALWAYS
+                R.id.controllingNever -> AppSettings.CONTROLLING_MODE_NEVER
+                else -> AppSettings.CONTROLLING_MODE_ON_INTERACTION
+            },
             bufferFrames = intOf(bufferFramesEdit, 2),
             lowLatencyHint = lowLatencyCheck.isChecked,
             fullscreenEnabled = fullscreenCheck.isChecked,
             debugMessagesEnabled = debugMessagesCheck.isChecked,
             displayTimeEnabled = displayTimeCheck.isChecked,
             keepScreenOnEnabled = keepScreenOnCheck.isChecked,
-            fastVideoRelaunchEnabled = fastVideoRelaunchCheck.isChecked
+            fastVideoRelaunchEnabled = fastVideoRelaunchCheck.isChecked,
+            detailedLogsEnabled = detailedLogsCheck.isChecked
         )
         AppSettings.save(this, snapshot)
         setResult(RESULT_OK)

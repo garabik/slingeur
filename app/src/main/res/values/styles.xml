@@ -22,20 +22,32 @@
         <item name="android:background">@drawable/ir_button_bg</item>
         <item name="android:textColor">#FFFFFF</item>
         <item name="android:textAllCaps">false</item>
+        <item name="android:textStyle">bold</item>
         <item name="android:textSize">13sp</item>
-        <item name="android:paddingStart">8dp</item>
-        <item name="android:paddingEnd">8dp</item>
+        <!-- Reduced from 8dp now that text is bold and needs a little more
+             of the button's own width to avoid clipping/wrapping; see
+             the per-button textSize overrides in activity_player.xml,
+             several of which were also shaved down a point for the same
+             reason. -->
+        <item name="android:paddingStart">5dp</item>
+        <item name="android:paddingEnd">5dp</item>
     </style>
 
     <!-- Wider variant for multi-letter labels (MENU, EXIT, INFO, SAT...),
-         matching the reference remote's own "wide" button class. Half the
-         base horizontal padding (the text needs less clearance than a
-         square single-glyph button to begin with) plus a narrower overall
-         width than before, now that there's less padding reserved. -->
+         matching the reference remote's own "wide" button class. Less
+         horizontal padding than the base style (the text needs less
+         clearance than a square single-glyph button to begin with) plus a
+         narrower overall width than before, now that there's less padding
+         reserved. Also a point smaller than the base textSize by default,
+         since bold text in a multi-letter label needs the extra headroom
+         more than a single glyph does; AppControlButton (its own longer labels:
+         SETTINGS, RELOGIN) overrides this per-button instead, already
+         needing to for even the non-bold text it used to be. -->
     <style name="IrButtonWide" parent="IrButton">
         <item name="android:layout_width">66dp</item>
-        <item name="android:paddingStart">4dp</item>
-        <item name="android:paddingEnd">4dp</item>
+        <item name="android:paddingStart">2dp</item>
+        <item name="android:paddingEnd">2dp</item>
+        <item name="android:textSize">12sp</item>
     </style>
 
     <style name="IrButtonRed" parent="IrButton">

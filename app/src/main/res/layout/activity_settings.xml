@@ -79,9 +79,18 @@
                 android:text="Legacy OMX (Samsung only)" />
         </RadioGroup>
 
-        <CheckBox android:id="@+id/pacingCheck" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="Pace video to real-time" />
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:textStyle="bold" android:layout_marginTop="12dp" android:text="Controlling mode" />
+
+        <RadioGroup android:id="@+id/controllingModeGroup" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:orientation="vertical">
+            <RadioButton android:id="@+id/controllingAlways" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Always" />
+            <RadioButton android:id="@+id/controllingOnInteraction" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="On interaction (default)" />
+            <RadioButton android:id="@+id/controllingNever" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Never" />
+        </RadioGroup>
 
         <TextView style="@style/FieldLabel" android:text="Buffer size (frames)" />
         <EditText android:id="@+id/bufferFramesEdit" android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -95,6 +104,9 @@
 
         <CheckBox android:id="@+id/debugMessagesCheck" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:text="Show debug messages" />
+
+        <CheckBox android:id="@+id/detailedLogsCheck" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:text="Detailed logcat logs" />
 
         <CheckBox android:id="@+id/displayTimeCheck" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:text="Display current time" />

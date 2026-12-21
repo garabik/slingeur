@@ -231,17 +231,51 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // the same way so resumeVideoForSettings() can detect and apply a
     // change live, independent of whatever that other check decides.
     @Volatile private var activeBufferFrames = -1
-    // Same story as activeBufferFrames just above, for "Pace video to
-    // real time" -- also local-only, also never part of the
-    // stream-affecting check, and submitVideoFrame/submitAudioFrame/
-    // doResync() used to read the session-start Snapshot's own
-    // s.pacingEnabled directly (frozen for the whole session, same gap
-    // bufferFrames had) rather than this.
+    // Same story as activeBufferFrames just above, for "Controlling mode"
+    // -- also local-only, also never part of the stream-affecting check,
+    // and submitVideoFrame/submitAudioFrame/doResync() used to read the
+    // session-start Snapshot's own s.pacingEnabled directly (frozen for
+    // the whole session, same gap bufferFrames had) rather than this, back
+    // when this was a plain on/off "Pace video to real time" setting.
+    // Derived from activeControllingMode below (true unless that's
+    // CONTROLLING_MODE_ALWAYS) rather than read from AppSettings a second
+    // time, so the two can never disagree with each other.
     @Volatile private var activePacingEnabled = false
+    // Settings' three-way "Controlling mode": ALWAYS (pacing permanently
+    // off, same as the old "Pace video to real time" unchecked --
+    // activePacingEnabled above stays false the whole session regardless
+    // of taps/keypresses), ON_INTERACTION (today's long-standing default --
+    // paced normally, with enterOrExtendControlMode() bypassing that
+    // temporarily on a tap/keypress, same as before this setting existed),
+    // or NEVER (paced normally, and enterOrExtendControlMode() becomes a
+    // no-op -- see its own early-return -- so a tap/keypress never
+    // triggers a resync or the temporary bypass at all, just sends the IR
+    // code and otherwise leaves playback alone).
+    @Volatile private var activeControllingMode = AppSettings.CONTROLLING_MODE_ON_INTERACTION
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var hideControlsRunnable: Runnable? = null
     private var debugMessagesEnabled = false
+    // "Detailed logcat logs" -- gates the high-volume/diagnostic Log.d
+    // call sites scattered through this file (per-tick telemetry, per-
+    // frame tracing, pacer-internals tracing) added while chasing specific
+    // device-reported bugs, as opposed to the handful of genuinely major-
+    // event ones (status()'s own log, resync decisions, video/audio codec
+    // errors, a stuck audio decoder being restarted) that stay unconditional
+    // regardless of this setting -- those are rare and almost always
+    // exactly what you'd want in a bug report, where the gated ones are
+    // normally just noise. @Volatile since, unlike debugMessagesEnabled
+    // above (only ever read from the main-thread-driven debugTick), the
+    // gated call sites run on the demux/session thread, the codec callback
+    // thread, and MediaPacer's own dispatch thread. Refreshed in
+    // applyDebugVisibility() alongside debugMessagesEnabled -- see its own
+    // comment for why that hook (not also resumeVideoForSettings(), unlike
+    // activePacingEnabled/activeControllingMode) is enough here: this only
+    // gates logging, never playback behavior, so there's no equivalent
+    // "picking up a settings change without needing a reconnect" problem
+    // to solve beyond what onResume() already gives every other screen-only
+    // preference.
+    @Volatile private var detailedLogsEnabled = false
     // Last physical key event seen by onKeyDown, shown on the debug row
     // when debug is on -- handy for checking what keyCode a given remote
     // button actually sends, without needing logcat.
@@ -801,15 +835,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // from a brief spike, or correlate it with the system-level
             // stalls logcat does capture). Every tick (500ms) is deliberately
             // verbose here, not throttled -- a short reproduction capture is
-            // the point, not continuous production logging.
-            android.util.Log.d(
-                "SlingboxPlayer",
-                "[tick] avOffset=%.3fs corr=%dus backlogKB=%.0f catchUp=%b vPending=%d aPending=%d resync=%s (%dms ago)".format(
-                    avOffsetSec, mediaPacer?.audioScheduleCorrectionUs ?: 0L, backlogKB,
-                    mediaPacer?.videoCatchUpActive ?: false, videoPump?.pendingCount ?: -1, audioPump?.pendingCount ?: -1,
-                    lastResyncKind, now - lastResyncAtMs
+            // the point, not continuous production logging -- which is
+            // exactly why this is gated behind "Detailed logcat logs"
+            // rather than left unconditional: at 2 lines/second for the
+            // whole session, this is the single biggest source of the
+            // "excessive" logcat volume that setting exists to silence.
+            if (detailedLogsEnabled) {
+                android.util.Log.d(
+                    "SlingboxPlayer",
+                    "[tick] avOffset=%.3fs corr=%dus backlogKB=%.0f catchUp=%b vPending=%d aPending=%d resync=%s (%dms ago)".format(
+                        avOffsetSec, mediaPacer?.audioScheduleCorrectionUs ?: 0L, backlogKB,
+                        mediaPacer?.videoCatchUpActive ?: false, videoPump?.pendingCount ?: -1, audioPump?.pendingCount ?: -1,
+                        lastResyncKind, now - lastResyncAtMs
+                    )
                 )
-            )
+            }
             // Only re-sampled once a full second has actually elapsed (ticks
             // in between just keep showing the last computed value), so this
             // reads as a stable per-second rate rather than jittering with
@@ -1858,7 +1898,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // with it off, it only shows while the rest of the controls (remote, top
     // bar) are up, same as them.
     private fun applyDebugVisibility() {
-        debugMessagesEnabled = AppSettings.load(this).debugMessagesEnabled
+        val fresh = AppSettings.load(this)
+        debugMessagesEnabled = fresh.debugMessagesEnabled
+        detailedLogsEnabled = fresh.detailedLogsEnabled
+        mediaPacer?.detailedLogsEnabled = fresh.detailedLogsEnabled
         syncStatusVisibility()
     }
 
@@ -1933,8 +1976,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // next if none is buffered -- see doResync()'s own "draining" branch),
     // and cancels/reverts any cushion-ramp slowdown still running from an
     // earlier control-mode exit (see cancelPendingRampCallback()'s own
-    // comment).
+    // comment). A no-op under "Controlling mode" = NEVER (see
+    // activeControllingMode's own field comment) -- callers (sendIr(),
+    // onTap()) keep doing whatever else they do regardless (sending the
+    // actual IR code, showing/hiding the on-screen controls), only this
+    // function's own resync/bypass/indicator side effects are skipped.
     private fun enterOrExtendControlMode() {
+        if (activeControllingMode == AppSettings.CONTROLLING_MODE_NEVER) return
         controlModeActive = true
         controlModeIndicatorView.visibility = android.view.View.VISIBLE
         resyncRequested = true
@@ -2448,7 +2496,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         activeIframeRate = s.iframeRate
         activeAudioBitRate = s.audioBitRate
         activeBufferFrames = s.bufferFrames
-        activePacingEnabled = s.pacingEnabled
+        activeControllingMode = s.controllingMode
+        activePacingEnabled = s.controllingMode != AppSettings.CONTROLLING_MODE_ALWAYS
         // A stale non-100 reading (e.g. a session that died mid-ramp)
         // shouldn't carry over and show as still-slowed on a brand new one
         // that hasn't actually touched audioTrack's playback params at all.
@@ -2649,8 +2698,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // Was silent before -- see AUDIO_PENDING_DROP_TARGET_SEC's
                 // own comment for why this needed to actually start
                 // firing; logging it now so it's visible whether/how
-                // often it does.
-                android.util.Log.d("SlingboxPlayer", "[audio] dropped $dropped oldest pending chunk(s), cap=$cap")
+                // often it does. Gated: a real, if minor, audible effect
+                // each time (see dropOldestIfExceeding()'s own comment),
+                // but routine enough under a deep cushion to not belong in
+                // the always-on set.
+                if (detailedLogsEnabled) {
+                    android.util.Log.d("SlingboxPlayer", "[audio] dropped $dropped oldest pending chunk(s), cap=$cap")
+                }
             }
         }
 
@@ -2747,6 +2801,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             onAudioSubmit = { bytes, boxTimeMs, source -> feedAudioToPump(bytes, boxTimeMs, source) },
             dispatchLock = dispatchLock
         )
+        pacer.detailedLogsEnabled = detailedLogsEnabled
         mediaPacer = pacer
 
         keepAliveThread = Thread {
@@ -3083,8 +3138,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // still waiting for that first post-gap render (the same
             // lastRenderedVideoPtsMs<0 condition the other diagnostic
             // watches) answers that directly, self-limiting to exactly the
-            // window in question.
-            if (lastRenderedVideoPtsMs < 0) {
+            // window in question. Gated: per-frame, so firing constantly
+            // whenever lastRenderedVideoPtsMs is invalid for any length of
+            // time (not just during the specific gap it was added for).
+            if (detailedLogsEnabled && lastRenderedVideoPtsMs < 0) {
                 android.util.Log.d(
                     "SlingboxPlayer",
                     "[video] handleCompleteVideoFrame: boxTimeMs=%d isKeyFrame=%b size=%dB videoCodecReady=%b".format(
@@ -3686,14 +3743,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // logged too, to settle by inspection whether a jump like
             // "10.6s" is simply this session's own configured buffer depth
             // (not a bug at all) or something else entirely.
-            resumeVideoForSettingsCallCount++
-            android.util.Log.d(
-                "SlingboxPlayer",
-                "[video] resumeVideoForSettings(#%d) called, mode=%s, activeBufferFrames=%d, activeFrameRate=%d (cushion~%.2fs)".format(
-                    resumeVideoForSettingsCallCount, mode, activeBufferFrames, activeFrameRate,
-                    activeBufferFrames.coerceAtLeast(0).toDouble() / activeFrameRate.coerceAtLeast(1)
+            if (detailedLogsEnabled) {
+                resumeVideoForSettingsCallCount++
+                android.util.Log.d(
+                    "SlingboxPlayer",
+                    "[video] resumeVideoForSettings(#%d) called, mode=%s, activeBufferFrames=%d, activeFrameRate=%d (cushion~%.2fs)".format(
+                        resumeVideoForSettingsCallCount, mode, activeBufferFrames, activeFrameRate,
+                        activeBufferFrames.coerceAtLeast(0).toDouble() / activeFrameRate.coerceAtLeast(1)
+                    )
                 )
-            )
+            }
             // Buffer size (bufferFrames) is a purely local/global setting,
             // never sent to the box, so it was never part of
             // onActivityResult's own "did anything stream-affecting
@@ -3729,10 +3788,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // that re-anchor now instead of leaving it to chance.
                 pacer.rebaseOffset()
             }
-            // "Pace video to real time" is the same kind of local-only
-            // setting, with the same gap (see activePacingEnabled's own
-            // field comment) -- but unlike a plain cushion-size change,
-            // toggling this switches submitVideoFrame/submitAudioFrame
+            // "Controlling mode" is the same kind of local-only setting,
+            // with the same gap (see activePacingEnabled's own field
+            // comment) -- but unlike a plain cushion-size change, its
+            // ALWAYS value switches submitVideoFrame/submitAudioFrame
             // between going through this queue at all or bypassing it
             // entirely, i.e. exactly the same situation
             // controlModeActive's own escape hatch creates. Handled the
@@ -3744,9 +3803,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // racing against the newly-direct-fed content); turning it
             // back ON re-anchors fresh, since whatever offsetUs was
             // tracking is likely stale after however long pacing was off.
-            if (freshLocalSettings.pacingEnabled != activePacingEnabled) {
+            // activeControllingMode itself (used by enterOrExtendControlMode()
+            // to decide whether NEVER should suppress it) is refreshed
+            // unconditionally, regardless of whether this flip actually
+            // changed activePacingEnabled -- a plain ON_INTERACTION <->
+            // NEVER change, for instance, never touches pacing at all.
+            activeControllingMode = freshLocalSettings.controllingMode
+            val freshActivePacing = freshLocalSettings.controllingMode != AppSettings.CONTROLLING_MODE_ALWAYS
+            if (freshActivePacing != activePacingEnabled) {
                 val wasEnabled = activePacingEnabled
-                activePacingEnabled = freshLocalSettings.pacingEnabled
+                activePacingEnabled = freshActivePacing
                 if (wasEnabled && !activePacingEnabled) {
                     pacer.reset()
                     videoPtsMatcher.dropNewest(pacer.lastDroppedVideoCount)
@@ -4317,10 +4383,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // audio-stuck watchdog) had fired, so there was no way to tell which
         // of the three call sites below (or the low-latency-retry's own
         // recursive call) was actually responsible. Logging the caller right
-        // at entry, unconditionally, settles that the next time this
-        // recurs -- this is cheap enough to leave in permanently rather than
-        // strip out once answered.
-        android.util.Log.d("SlingboxPlayer", "[video] setupVideoCodec called by $caller (lowLatencyHint=$lowLatencyHint)")
+        // at entry settles that the next time this recurs -- gated behind
+        // "Detailed logcat logs" now that it's answered for the cases seen
+        // so far, rather than left unconditional forever.
+        if (detailedLogsEnabled) {
+            android.util.Log.d("SlingboxPlayer", "[video] setupVideoCodec called by $caller (lowLatencyHint=$lowLatencyHint)")
+        }
         val codec = createVideoDecoder(decoderMode)
         lastVideoDecoderName = codec.name
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
@@ -4396,8 +4464,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // entry rather than its own), or firing non-empty but still
                 // somehow mismatched? Logging every call here, gated the
                 // same way as that other diagnostic, distinguishes all
-                // three directly.
-                if (lastRenderedVideoPtsMs < 0) {
+                // three directly. Gated, same reasoning as
+                // handleCompleteVideoFrame's own identical guard above.
+                if (detailedLogsEnabled && lastRenderedVideoPtsMs < 0) {
                     android.util.Log.d(
                         "SlingboxPlayer",
                         "[video] onOutputBufferAvailable: size=%dB willPop=%b".format(info.size, info.size > 0)
@@ -4451,8 +4520,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                             // bogus reading traces to this video timestamp
                             // itself already being wrong/stale at the moment
                             // it first becomes valid again, rather than to
-                            // anything downstream.
-                            if (lastRenderedVideoPtsMs < 0) {
+                            // anything downstream. Gated -- also skips the
+                            // audioTrack/estimatePtsAtFrame work below
+                            // entirely when disabled, not just the log call.
+                            if (detailedLogsEnabled && lastRenderedVideoPtsMs < 0) {
                                 val track = audioTrack
                                 val rate = audioSampleRateForTimestamp
                                 val audioNowMs: Double? = if (track != null && rate > 0) {
@@ -5355,6 +5426,12 @@ private class MediaPacer(
     // not an unbounded demand, since it can never dispatch faster than
     // real content actually arrives either way.
     @Volatile var videoCatchUpActive = false
+    // Mirrors PlayerActivity's own detailedLogsEnabled (see its field
+    // comment) -- set from outside right after construction and whenever
+    // that setting changes, the same way videoCatchUpActive above is kept
+    // in step from outside rather than this class reading AppSettings
+    // itself.
+    @Volatile var detailedLogsEnabled = false
     // Set by startCushionRamp(), nulled again once the ramp completes --
     // see that method's own comment. Read in submit() to compute how much
     // of the deliberate cushion delay to withhold from *both* streams
@@ -5676,12 +5753,14 @@ private class MediaPacer(
             // was, and its own boxTimeMs, settles whether that anchor choice
             // itself is where the two streams' measured positions actually
             // diverge.
-            android.util.Log.d(
-                "SlingboxPlayer",
-                "[pacer] offsetUs anchored fresh by %s: boxTimeMs=%d cushionUs=%d -> offset=%d".format(
-                    if (isVideo) "video" else "audio", boxTimeMs, cushionUs, offset
+            if (detailedLogsEnabled) {
+                android.util.Log.d(
+                    "SlingboxPlayer",
+                    "[pacer] offsetUs anchored fresh by %s: boxTimeMs=%d cushionUs=%d -> offset=%d".format(
+                        if (isVideo) "video" else "audio", boxTimeMs, cushionUs, offset
+                    )
                 )
-            )
+            }
         }
         var rawPts = boxTimeMs * 1000 + offset
         // Defensive clamp: an item landing already wildly overdue under the

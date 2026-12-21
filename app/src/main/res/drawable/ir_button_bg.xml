@@ -1,24 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- IR remote button background: transparent-ish fill (so video stays visible
-     through it) with a visible outline, rather than a stock solid Button.
-     D-pad/TV remote focus gets a distinct, brighter, thicker border, the
-     only way to tell which button an OK press would activate when
-     navigating by D-pad instead of touch. Pill-shaped (corner radius >=
-     half the button height), unlike app_control_button_bg.xml's square-ish
-     one, so IR remote keys read as one visually distinct class of button
-     from the app controls (Settings/Aspect/Relogin/Quit) at a glance. -->
+     through it), rather than a stock solid Button. No outline in the default
+     state (was visually distracting over video); D-pad/TV remote focus still
+     gets a distinct, brighter, thicker border, the only way to tell which
+     button an OK press would activate when navigating by D-pad instead of
+     touch. Pill-shaped (corner radius >= half the button height), unlike
+     app_control_button_bg.xml's square-ish one, so IR remote keys read as
+     one visually distinct class of button from the app controls (Settings/
+     Aspect/Relogin/Quit) at a glance. Fill is a lighter gray, not black, in
+     both states; plain black read as too dark/harsh once the border was
+     removed. -->
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_focused="true">
         <shape android:shape="rectangle">
-            <solid android:color="#60000000" />
+            <solid android:color="#70505050" />
             <stroke android:width="4dp" android:color="#FFFFFFFF" />
             <corners android:radius="28dp" />
         </shape>
     </item>
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="#40000000" />
-            <stroke android:width="2dp" android:color="#80FFFFFF" />
+            <solid android:color="#50505050" />
             <corners android:radius="28dp" />
         </shape>
     </item>
