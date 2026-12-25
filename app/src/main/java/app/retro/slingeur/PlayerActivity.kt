@@ -100,6 +100,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var irFlashHideRunnable: Runnable? = null
     private var brightnessFeedbackHideRunnable: Runnable? = null
     private lateinit var irGrid: android.view.View
+    private lateinit var customButton: Button
+    private lateinit var customGrid: android.widget.GridLayout
     private lateinit var rootFrame: android.view.View
 
     @Volatile private var running = false
@@ -1129,6 +1131,21 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // large, fast swipe. This cooldown (checked on ACTION_UP) suppresses
     // tap/swipe for a brief window after any pinch activity instead.
     private var lastMultiTouchAt = 0L
+    // Double-tap-to-unzoom: deliberately NOT Android's own GestureDetector/
+    // OnDoubleTapListener, which would mean deferring every *single* tap's
+    // own onTap() (resync + show/hide controls) by a few hundred ms to find
+    // out whether a second one follows -- a real, noticeable regression
+    // from today's instant response. Instead, onTap() keeps firing
+    // immediately on every confirmed tap exactly as before; this just also
+    // remembers when/where the most recent one landed, so a second
+    // confirmed tap landing soon enough and close enough to it can be
+    // recognized as a double-tap *in addition*, same spirit as
+    // lastMultiTouchAt's own hand-rolled timing check just above. Reset to
+    // 0 once consumed, so a third quick tap isn't misread as doubling up
+    // with the second.
+    private var lastTapUpAtMs = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
 
     private val SETTINGS_REQUEST_CODE = 1001
 
@@ -1156,6 +1173,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         clockView = findViewById(R.id.clockView)
         brightnessFeedbackView = findViewById(R.id.brightnessFeedbackView)
         irGrid = findViewById(R.id.irGrid)
+        customButton = findViewById(R.id.customButton)
+        customGrid = findViewById(R.id.customGrid)
         // Default: the remote's buttons are NOT reachable by D-pad focus-
         // search at all, even while visible -- this is what keeps a stock
         // Android device's physical/HW keyboard working exactly as before
@@ -1264,13 +1283,126 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             stopPlayback()
             finish()
         }
+        customButton.setOnClickListener { toggleCustomGrid() }
 
         // Every Button under irGrid carries its IR code(s) as android:tag
         // (a plain Int, or a comma-separated list for macro buttons like
         // 555/666/999) -- exactly mirroring ABCryptobox_Remote.html's own
         // value="..." attribute. Wiring it generically this way means a new
-        // remote button only needs a layout change, no matching Kotlin.
+        // remote button only needs a layout change, no matching Kotlin. Run
+        // before buildCustomGrid() below, deliberately -- customGrid is
+        // still empty at this point, so this walk never reaches its 81
+        // buttons at all; they set their own click listeners directly
+        // instead (see that function's own comment for why).
         wireIrButtons(irGrid)
+        buildCustomGrid()
+    }
+
+    // See customGrid's own layout comment. code -> the existing button's
+    // own label, for every code already reachable via a simpler button
+    // elsewhere on this remote -- deliberately not exhaustive (every other
+    // code just shows its own bare two-digit number in the grid, in
+    // italics -- see buildCustomGrid() -- to mark it as *not* one of
+    // these). Kept as one small table here rather than duplicated across
+    // 38 of the 81 hand-written Buttons customGrid would otherwise need.
+    private val customGridLabels: Map<Int, String> = mapOf(
+        1 to "PWR", 8 to "MUTE", 9 to "1", 10 to "2", 11 to "3", 12 to "4", 13 to "5",
+        14 to "6", 15 to "7", 16 to "8", 17 to "9", 18 to "0", 21 to "LAST", 24 to "▶",
+        25 to "■", 26 to "II", 27 to "«", 28 to "»", 29 to "●", 33 to "MENU", 35 to "EPG",
+        36 to "EXIT", 38 to "▲", 39 to "▼", 40 to "◀", 41 to "▶", 42 to "OK", 43 to "PG-",
+        44 to "PG+", 46 to "INFO", 63 to "FAV", 64 to "SAT", 69 to "TV/R", 71 to "SUB",
+        74 to "FIND", 75 to "VMOD", 76 to "TXT", 77 to "AUDIO"
+    )
+
+    // customGrid's buttons are all the same 56dp square as the rest of the
+    // remote's plain IrButton-styled ones (not IrButtonWide's wider 66dp),
+    // so a label that already fits comfortably at IrButtonWide's own size
+    // elsewhere (INFO/TV-R/FIND/VMOD/AUDIO) still needs shrinking further
+    // here. Per-label, not per-length: several genuinely different-length
+    // labels (the single glyphs here) already have their own proven size
+    // from elsewhere on this exact 56dp button style, so reusing those
+    // outright is safer than re-deriving a length-based rule that might
+    // not actually fit them.
+    private fun customGridTextSizeSp(label: String): Float = when (label) {
+        "▲", "▼", "◀", "▶", "«", "»", "●", "■" -> 22f
+        "II" -> 18f
+        "OK" -> 15f
+        "PWR", "EPG", "FAV", "SAT", "SUB", "TXT", "PG+", "PG-" -> 12f
+        "MUTE", "MENU", "EXIT", "LAST", "INFO", "TV/R", "FIND", "VMOD" -> 11f
+        "AUDIO" -> 9f
+        else -> 13f // plain 1-2 digit numbers, same as IrButton's own default
+    }
+
+    // Populates customGrid with one Button per raw IR code 1..81, 4 to a
+    // column (so it reads top-to-bottom within a column, then continues in
+    // the next one to the right) -- see customGrid's own layout comment
+    // for why this is built in code rather than by hand. Each button
+    // mirrors IrButton's own visual style (same background drawable, bold
+    // white text, same 56dp footprint) without actually applying that
+    // style object, since a style's layout_width/height/margin items only
+    // take effect through normal XML inflation, not when a View is
+    // constructed directly in code -- setting the same handful of
+    // properties here directly is simpler than working around that. A
+    // code with no existing button elsewhere (customGridLabels has
+    // nothing for it) shows its own bare code number instead, zero-padded
+    // to two digits for a uniform width, and in italics specifically to
+    // flag it as "not one of the existing buttons" at a glance -- every
+    // mapped label stays upright (Typeface.BOLD, not BOLD_ITALIC) and
+    // exactly as that other button already shows it, unpadded. Runs once,
+    // in onCreate(): cheap enough (81 plain Buttons) to build eagerly
+    // rather than tracking whether it's needed yet.
+    private fun buildCustomGrid() {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+        for (code in 1..81) {
+            val idx = code - 1
+            val mappedLabel = customGridLabels[code]
+            val label = mappedLabel ?: "%02d".format(code)
+            val btn = Button(this)
+            btn.background = getDrawable(R.drawable.ir_button_bg)
+            btn.setTextColor(android.graphics.Color.WHITE)
+            btn.isAllCaps = false
+            btn.setTypeface(
+                btn.typeface,
+                if (mappedLabel != null) android.graphics.Typeface.BOLD else android.graphics.Typeface.BOLD_ITALIC
+            )
+            btn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, customGridTextSizeSp(label))
+            btn.setPadding(dp(5), 0, dp(5), 0)
+            btn.text = label
+            btn.tag = code.toString()
+            val lp = android.widget.GridLayout.LayoutParams(
+                android.widget.GridLayout.spec(idx % 4), android.widget.GridLayout.spec(idx / 4)
+            )
+            lp.width = dp(56)
+            lp.height = dp(56)
+            lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+            btn.layoutParams = lp
+            btn.setOnClickListener { sendIr(code.toString()) }
+            customGrid.addView(btn, lp)
+        }
+    }
+
+    // Toggles customGrid's own visibility -- see its layout comment for why
+    // this (not an AppSettings-backed preference) is the whole of the
+    // "expand/collapse" state: showControls() collapses it again on every
+    // fresh remote show regardless of what this last left it at. Expanding
+    // it also scrolls irGrid to actually bring it into view -- it's the
+    // last block, off the right edge of the screen the vast majority of
+    // the time this gets tapped, so without this the grid would appear
+    // with no visible sign anything happened. Posted (runs after this
+    // layout pass places customGrid's newly-visible children) rather than
+    // computed from customGrid.left/width right here, since both are still
+    // 0 until that pass runs.
+    private fun toggleCustomGrid() {
+        val expanding = customGrid.visibility != View.VISIBLE
+        customGrid.visibility = if (expanding) View.VISIBLE else View.GONE
+        if (expanding) {
+            irGrid.post {
+                (irGrid as android.widget.HorizontalScrollView).smoothScrollTo(
+                    (customGrid.left - (16 * resources.displayMetrics.density).toInt()).coerceAtLeast(0), 0
+                )
+            }
+        }
     }
 
     private fun wireIrButtons(view: android.view.View) {
@@ -1636,6 +1768,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // all in that case -- arrow keys/letters still reach onKeyDown.
     private fun showControls(dpadFocus: Boolean = false) {
         irGrid.visibility = android.view.View.VISIBLE
+        // See customGrid's own layout comment -- always starts collapsed
+        // on a fresh show, regardless of whatever toggleCustomGrid() last
+        // left it at.
+        customGrid.visibility = android.view.View.GONE
         debugOverlay.visibility = android.view.View.VISIBLE
         syncStatusVisibility()
         if (dpadFocus) {
@@ -2126,7 +2262,17 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (panActive) {
                     val slop = ViewConfiguration.get(this).scaledTouchSlop
                     if (Math.abs(event.x - touchDownX) < slop && Math.abs(event.y - touchDownY) < slop) {
-                        onTap()
+                        // panActive is only ever true while zoomed (see its
+                        // own field comment), so this is exactly "a confirmed
+                        // tap while zoomed in" -- the one place
+                        // isDoubleTap()'s double-tap-to-unzoom actually
+                        // applies.
+                        if (isDoubleTap(event.x, event.y)) {
+                            resetZoom()
+                        } else {
+                            recordTapUp(event.x, event.y)
+                            onTap()
+                        }
                     }
                 } else if (!volumeDragActive && !brightnessDragActive &&
                     System.currentTimeMillis() - lastMultiTouchAt >= PINCH_COOLDOWN_MS) {
@@ -2135,6 +2281,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     val dy = event.y - touchDownY
                     val swipeThresholdPx = SWIPE_THRESHOLD_DP * resources.displayMetrics.density
                     if (Math.abs(dx) < slop && Math.abs(dy) < slop) {
+                        // Not zoomed here (this whole branch is the "pan
+                        // inactive" one), so there's nothing for a double-tap
+                        // to do yet -- still recorded, so a double-tap that
+                        // happens to straddle a zoom-level change right at
+                        // this instant isn't misread by isDoubleTap()'s next
+                        // call, but not itself checked.
+                        recordTapUp(event.x, event.y)
                         onTap()
                     } else if (Math.max(Math.abs(dx), Math.abs(dy)) >= swipeThresholdPx) {
                         // Any of the four directions works, grouped into two
@@ -2171,6 +2324,42 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         } catch (_: Exception) {
             0.5f
         }
+    }
+
+    // ---- double-tap-to-unzoom ----
+
+    // True (and consumes lastTapUpAtMs, so a third quick tap can't double up
+    // with the second) if this tap-up lands soon enough and close enough to
+    // the previous one to count as the second half of a double-tap. Uses the
+    // platform's own double-tap timeout/slop (ViewConfiguration), same as
+    // scaledTouchSlop already used throughout onRootTouch, rather than a
+    // hardcoded guess -- respects whatever a device/accessibility setting
+    // overrides those to.
+    private fun isDoubleTap(x: Float, y: Float): Boolean {
+        val vc = ViewConfiguration.get(this)
+        val isDouble = lastTapUpAtMs != 0L &&
+            System.currentTimeMillis() - lastTapUpAtMs <= ViewConfiguration.getDoubleTapTimeout() &&
+            Math.abs(x - lastTapUpX) < vc.scaledDoubleTapSlop &&
+            Math.abs(y - lastTapUpY) < vc.scaledDoubleTapSlop
+        if (isDouble) lastTapUpAtMs = 0L
+        return isDouble
+    }
+
+    private fun recordTapUp(x: Float, y: Float) {
+        lastTapUpAtMs = System.currentTimeMillis()
+        lastTapUpX = x
+        lastTapUpY = y
+    }
+
+    // isDoubleTap()'s own action once recognized while zoomed. Deliberately
+    // doesn't also call onTap() -- meant to read as its own distinct
+    // gesture (a pinch landing back at 1x doesn't pop the remote open
+    // either), not "a tap that also happens to reset zoom."
+    private fun resetZoom() {
+        zoomScale = 1f
+        panX = 0f
+        panY = 0f
+        applyZoomPan()
     }
 
     // ---- tap handling: resync + show/hide controls ----
@@ -4108,6 +4297,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
          * both create what they need on their own, same as any other
          * session start. Audio is deliberately untouched -- this is
          * specifically a video-format event.
+         *
+         * Doesn't touch vWidth/vHeight itself -- readAndDemuxPacket's own
+         * onAsfResyncFound callback (right beside where this is called)
+         * updates those from the box's own freshly-resynced ASF header,
+         * once resyncToNextAsfBoundary finds one, so the next
+         * initVideoCodecFromFirstFrame call (triggered by whatever key
+         * frame arrives after this) configures the new decoder for
+         * whatever the box's real new resolution actually is, not
+         * whatever the session's very first connection happened to be.
          */
         fun restartVideoForFormatChange() {
             status("Video format restarted, waiting for a fresh key frame...")
@@ -4233,6 +4431,38 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         } catch (e: Exception) {
                             android.util.Log.e("SlingboxPlayer", "restartVideoForFormatChange failed", e)
                         }
+                    },
+                    onAsfResyncFound = { header ->
+                        // Asked for explicitly: a toast on every occurrence,
+                        // not just a log line, to get a feel for how often a
+                        // format restart actually happens in practice.
+                        toast("Video format restarted (resolution change?)")
+                        // The box's own fresh Stream Properties Object --
+                        // see onAsfResyncFound's own parameter comment for
+                        // why this, not the session-start header, is what
+                        // vWidth/vHeight should follow from here on. Best-
+                        // effort: AsfHeader.parse() throws if this isn't a
+                        // complete, well-formed header (e.g. the box sent
+                        // something unexpected), and a header with no video
+                        // Stream Properties Object at all (legitimately,
+                        // e.g. the stream switched to audio-only) parses
+                        // fine but leaves videoWidth/videoHeight at 0 --
+                        // either way, just keep whatever vWidth/vHeight
+                        // already were rather than apply a bogus update.
+                        try {
+                            val fresh = AsfHeader.parse(header)
+                            if (fresh.videoWidth > 0 && fresh.videoHeight > 0) {
+                                vWidth = fresh.videoWidth
+                                vHeight = fresh.videoHeight
+                                lastVideoWidth = vWidth
+                                lastVideoHeight = vHeight
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.e("SlingboxPlayer", "Could not parse post-restart ASF header", e)
+                        }
+                    },
+                    onAsfResyncFailed = {
+                        toast("Video format restarted, stream realignment failed; reconnecting")
                     }
                 ) { e ->
                     when (e.streamNumber) {

@@ -281,13 +281,45 @@
             </LinearLayout>
 
             <!-- Block: quick-channel macros (each sends several keycodes in
-                 sequence), stacked vertically to save width. -->
+                 sequence), stacked vertically to save width. "Custom" below
+                 999 toggles customGrid's own visibility (see
+                 PlayerActivity.toggleCustomGrid()); deliberately no
+                 android:tag, same reasoning as the app-controls block's own
+                 Settings/Aspect/Relogin/Quit buttons, since it's a UI
+                 toggle, not an IR button. -->
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:orientation="vertical">
                 <Button style="@style/IrButtonWide" android:tag="46,13,13,13" android:text="555" />
                 <Button style="@style/IrButtonWide" android:tag="46,14,14,14" android:text="666" />
                 <Button style="@style/IrButtonWide" android:tag="46,17,17,17,39,39" android:text="999" />
+                <Button android:id="@+id/customButton" style="@style/IrButtonWide" android:text="Custom" android:textSize="10sp" />
             </LinearLayout>
+
+            <!-- Block: expandable grid of every raw IR code 1-81 (4 rows x
+                 21 columns; the last column only has code 81 in its first
+                 row, the other three cells there empty), for the
+                 less-frequently-used ones with no button of their own
+                 elsewhere on this remote. Hidden by default, toggled by the
+                 "Custom" button above (which also scrolls irGrid to bring
+                 this block into view; see toggleCustomGrid()), and always
+                 collapsed again the next time the remote is shown fresh
+                 (see showControls()) rather than remembered; deliberately
+                 not persisted to AppSettings. Starts empty:
+                 PlayerActivity.buildCustomGrid() populates its 81 buttons in
+                 code (tag = the tapped code itself, text = the existing
+                 button's own label wherever that code already has one
+                 elsewhere on this remote, otherwise the bare two-digit
+                 number); see that function's own comment for why
+                 generating these beats hand-writing 81 Button elements
+                 here. No scroller of its own (unlike an earlier version of
+                 this block, which wrapped it in its own vertical
+                 ScrollView): at a plain 4 rows tall, it just sits as
+                 another block in irGridContent and scrolls horizontally
+                 the exact same way every other block here already does,
+                 rather than nesting a second scroller inside irGrid's own
+                 outer HorizontalScrollView. -->
+            <android.widget.GridLayout android:id="@+id/customGrid" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:rowCount="4" android:visibility="gone" />
 
         </LinearLayout>
     </HorizontalScrollView>

@@ -821,6 +821,22 @@ class SlingboxClient(
         // Lets the caller reset its own decoder state before the stream
         // gets reopened just below.
         onFormatRestart: () -> Unit = {},
+        // Fired right after a successful resyncToNextAsfBoundary(), with
+        // the box's own freshly-found ASF Header Object bytes -- the
+        // caller can feed this straight to AsfHeader.parse() to pick up
+        // the new resolution (this is the box's own real new Stream
+        // Properties Object, not a guess), something nothing previously
+        // did: vWidth/vHeight used to stay frozen at whatever the
+        // session's very first connection reported, even though this
+        // event is specifically how the box signals a mid-session
+        // resolution change. Also doubles as the "how often does this
+        // actually happen" signal the two onAsfResync* callbacks exist
+        // for in the first place.
+        onAsfResyncFound: (ByteArray) -> Unit = {},
+        // Fired instead of the above when no boundary turned up within
+        // resyncToNextAsfBoundary()'s own search limit -- i.e. right
+        // before this call falls back to returning false (reconnect).
+        onAsfResyncFailed: () -> Unit = {},
         onEntry: (StreamEntry) -> Unit
     ): Boolean {
         return try {
@@ -840,12 +856,14 @@ class SlingboxClient(
                     bts = 0
                     pendingTailStreamNumber = -1
                     onFormatRestart()
-                    if (resyncToNextAsfBoundary(sIn, raw)) {
+                    val header = resyncToNextAsfBoundary(sIn, raw)
+                    if (header != null) {
                         // Realigned on this same connection -- see
                         // resyncToNextAsfBoundary's own comment. No entries
                         // from this call (the restart packet carried none
                         // worth keeping), but the stream is healthy again,
                         // so the caller should just keep reading normally.
+                        onAsfResyncFound(header)
                         true
                     } else {
                         // No boundary turned up nearby -- fall back to the
@@ -853,6 +871,7 @@ class SlingboxClient(
                         // genuine socket close already takes, which (via
                         // PlayerActivity's own reuseClient path) tries just
                         // closeStream()+openStream() again first, cheaply.
+                        onAsfResyncFailed()
                         false
                     }
                 } else {
@@ -892,29 +911,46 @@ class SlingboxClient(
      * to resume -- no socket churn, no control-channel round trip.
      *
      * [raw] is the pksize-byte buffer that just triggered the restart
-     * (already consumed from the socket). Returns true if a boundary was
-     * found -- any bytes past the header that were already read get stashed
-     * via [pendingPeek] (same mechanism [peek] uses) so the next ordinary
-     * [readFullyStream] call picks them up first, rather than being lost.
-     * Returns false if no boundary turned up within
-     * [INLINE_RESYNC_SEARCH_LIMIT] extra bytes, in which case the caller
-     * falls back to closing and reopening the stream, same as before this
-     * existed.
+     * (already consumed from the socket). Returns the box's own fresh ASF
+     * Header Object bytes (everything from the start of [raw] up to and
+     * including the Data Object's own fixed fields -- the same shape
+     * [openStream]'s own `streamHeader` is, so [AsfHeader.parse] can read
+     * it directly) if a boundary was found; any bytes past it that were
+     * already read get stashed via [pendingPeek] (same mechanism [peek]
+     * uses) so the next ordinary [readFullyStream] call picks them up
+     * first, rather than being lost. Returns null if no boundary turned up
+     * within [INLINE_RESYNC_SEARCH_LIMIT] extra bytes, in which case the
+     * caller falls back to closing and reopening the stream, same as
+     * before this existed.
+     *
+     * Accumulates every byte read into [buf] wholesale, rather than
+     * trimming it back to a GUID-sized sliding window between chunks the
+     * way this used to (back when the only thing this needed to return was
+     * whether a match was found at all): a header spanning more than one
+     * 4096-byte read chunk would otherwise have its own earlier bytes
+     * already discarded by the time the match (at the very end of the
+     * header) is found, with no way to reconstruct the bytes this now
+     * needs to hand back. The whole accumulated buffer is bounded by
+     * [INLINE_RESYNC_SEARCH_LIMIT] either way, so keeping all of it instead
+     * of trimming costs nothing that matters here.
      */
-    private fun resyncToNextAsfBoundary(sIn: InputStream, raw: ByteArray): Boolean {
+    private fun resyncToNextAsfBoundary(sIn: InputStream, raw: ByteArray): ByteArray? {
         var buf = raw
         var searchedExtra = 0
         while (true) {
             val idx = indexOf(buf, ASF_DATA_OBJECT_GUID)
             if (idx >= 0) {
                 val headerLen = idx + ASF_DATA_OBJECT_FIXED_SIZE
+                val header: ByteArray
                 if (headerLen > buf.size) {
                     // Found right at the tail -- read the few remaining
                     // bytes of the Data Object's own fixed fields so the
                     // socket position itself ends up exactly at headerLen,
                     // same as openStream()'s own "consume" step.
-                    if (readFullyStream(sIn, headerLen - buf.size) == null) return false
+                    val tail = readFullyStream(sIn, headerLen - buf.size) ?: return null
+                    header = buf + tail
                 } else {
+                    header = buf.copyOfRange(0, headerLen)
                     val leftover = buf.copyOfRange(headerLen, buf.size)
                     if (leftover.isNotEmpty()) {
                         pendingPeek = leftover
@@ -922,20 +958,13 @@ class SlingboxClient(
                     }
                 }
                 log("Found ASF boundary inline after format restart; resuming on the same connection.")
-                return true
+                return header
             }
-            if (searchedExtra >= INLINE_RESYNC_SEARCH_LIMIT) return false
+            if (searchedExtra >= INLINE_RESYNC_SEARCH_LIMIT) return null
             val chunkSize = minOf(4096, INLINE_RESYNC_SEARCH_LIMIT - searchedExtra)
-            val more = readFullyStream(sIn, chunkSize) ?: return false
+            val more = readFullyStream(sIn, chunkSize) ?: return null
             searchedExtra += more.size
-            // Keep the scanned window bounded -- only the last
-            // (GUID.size - 1) bytes already scanned can still be the start
-            // of a match straddling this chunk boundary.
-            buf = if (buf.size > ASF_DATA_OBJECT_GUID.size) {
-                buf.copyOfRange(buf.size - (ASF_DATA_OBJECT_GUID.size - 1), buf.size) + more
-            } else {
-                buf + more
-            }
+            buf += more
         }
     }
 
