@@ -5,7 +5,7 @@ to a Slingbox, if reachable by an IP number (or DNS record); or to a
 running Gerry Dazoo's [Slinger server](https://github.com/GerryDazoo/Slinger)
 as an alternative to an existing Slinger player or `ffplay`.
 
-Current package is here: https://github.com/garabik/slingeur/releases/download/v1.3/slingeur-1.3-debug.apk
+Current package is here: https://github.com/garabik/slingeur/releases/download/v1.4/slingeur-1.4-debug.apk
 
 
 *Warning*: this is vibe-coded, with the help of Claude Sonnet 5. Claude wrote
@@ -117,6 +117,7 @@ less usability. Slinger custom remotes are not supported.
 * long-press OK:    the same as long-press c
 * teletext key:     the same as long-press c
 * a / Captions: Cycle aspect ratio (16:9, 4:3, zoom 4/3, fit screen)
+* w: Open Settings
 
 For limited physical remotes (such as those commonly used with Android TV), you can
 long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
