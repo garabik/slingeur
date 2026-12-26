@@ -6,11 +6,13 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Spinner
@@ -145,7 +147,7 @@ class SlingboxListActivity : Activity() {
         card.addView(networkFieldsContainer)
 
         labeled("Host (Slinger server: full URL also accepted, e.g. http://host:port/urlbase)", networkFieldsContainer)
-        val host = editText("Host", InputType.TYPE_TEXT_VARIATION_URI, networkFieldsContainer)
+        val host = editText("Host", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI, networkFieldsContainer)
         host.setText(box.host)
 
         labeled("Port", networkFieldsContainer)
@@ -153,8 +155,16 @@ class SlingboxListActivity : Activity() {
         port.setText(box.port.toString())
 
         labeled("Admin password", networkFieldsContainer)
-        val password = editText("Password", InputType.TYPE_TEXT_VARIATION_PASSWORD, networkFieldsContainer)
+        val password = editText("Password", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, networkFieldsContainer)
         password.setText(box.password)
+        // Typing blind with a TV remote is no fun.
+        val showPassword = CheckBox(this)
+        showPassword.text = "Show password"
+        showPassword.setOnCheckedChangeListener { _, checked ->
+            password.transformationMethod = if (checked) null else PasswordTransformationMethod.getInstance()
+            password.setSelection(password.text.length)
+        }
+        networkFieldsContainer.addView(showPassword)
 
         labeled("Video source (blank = leave as-is)", networkFieldsContainer)
         val videoSource = editText(

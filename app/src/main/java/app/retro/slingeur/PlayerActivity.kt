@@ -279,6 +279,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var hideControlsRunnable: Runnable? = null
+    private val reloginRunnable = Runnable { startPlayback() }
     private var debugMessagesEnabled = false
     // "Detailed logcat logs" -- gates the high-volume/diagnostic Log.d
     // call sites scattered through this file (per-tick telemetry, per-
@@ -1293,18 +1294,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         setRemoteClickListener(reloginButton) {
             // stopPlayback() blocks briefly (bounded joins) same as
             // quitButton's own click handler -- fine inline on the main
-            // thread. The 2s wait itself goes on its own throwaway thread
-            // so it doesn't freeze the UI, then startPlayback() (which
-            // reloads settings and spins up a fresh playThread) runs back
-            // on the main thread, same as every other caller of it.
+            // thread. The new session is cancelled by onPause() if the player
+            // is left in the meantime; onResume() then starts one anyway.
             stopPlayback()
-            Thread {
-                try {
-                    Thread.sleep(2000)
-                } catch (_: InterruptedException) {
-                }
-                runOnUiThread { startPlayback() }
-            }.start()
+            uiHandler.removeCallbacks(reloginRunnable)
+            uiHandler.postDelayed(reloginRunnable, 2000)
         }
         setRemoteClickListener(quitButton) {
             // stopPlayback() -> releaseSessionResources() already does a
@@ -2063,6 +2057,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         uiHandler.removeCallbacks(debugTick)
+        uiHandler.removeCallbacks(reloginRunnable)
         if (!(settingsPending && running)) {
             stopPlayback()
         }
@@ -2338,7 +2333,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     flashBrightness(newBrightness)
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                // Taken over by the system (e.g. an edge swipe for Back): not
+                // a finished tap or channel swipe, so nothing to act on.
+                volumeDragActive = false
+                brightnessDragActive = false
+                panActive = false
+            }
+            MotionEvent.ACTION_UP -> {
                 if (panActive) {
                     val slop = ViewConfiguration.get(this).scaledTouchSlop
                     if (Math.abs(event.x - touchDownX) < slop && Math.abs(event.y - touchDownY) < slop) {
@@ -2476,7 +2478,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // this always *upgrades* a plain-mode remote to navigable instead,
     // and only acts as a close when it's already navigable.
     private fun onLongPressShowRemote() {
-        resyncRequested = true
+        // Same exception as in enterOrExtendControlMode().
+        if (activeControllingMode != AppSettings.CONTROLLING_MODE_NEVER) resyncRequested = true
         if (remoteIsDpadNavigable()) {
             hideControls()
         } else {
@@ -3182,7 +3185,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // gated by the shared cooldown so a backlog that takes more than
             // one resync's worth of recovery to actually clear can't
             // retrigger itself before that recovery finishes.
-            if (System.currentTimeMillis() - lastResyncAtMs > 3000) resyncRequested = true
+            val accepted = System.currentTimeMillis() - lastResyncAtMs > 3000
+            if (accepted) resyncRequested = true
+            accepted
         },
             onVideoSubmit = { bytes, boxTimeMs, source -> feedVideoToPump(bytes, boxTimeMs, source) },
             onAudioSubmit = { bytes, boxTimeMs, source -> feedAudioToPump(bytes, boxTimeMs, source) },
@@ -3306,6 +3311,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // Starts true if Settings is open already, i.e. this is a reconnect
         // that happened behind it, with no surface to show video on.
         var videoSettingsPaused = settingsPending
+        // Set when a change of settings needs a new stream connection, checked
+        // in the main loop.
+        var streamReopenNeeded = false
         // codec.start() succeeding (see initVideoCodecFromFirstFrame) doesn't
         // guarantee it ever actually decodes anything -- e.g. if SPS/PPS
         // extraction from the first key frame failed below, some decoders
@@ -4265,6 +4273,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     val box = AppSettings.activeBox(this)
                     if (box != null) {
                         c.setVideoParameters(box.resolution, box.frameRate, box.videoBandwidth, box.videoSmoothness, box.iframeRate, box.audioBitRate)
+                        // "Audio only" (0) has its own packet size, and no
+                        // video in its header: both are only read when a
+                        // stream is opened.
+                        if ((box.resolution == 0) != (activeResolution == 0) && !isSlingerServer && !isLocalFile) {
+                            streamReopenNeeded = true
+                        }
                         activeResolution = box.resolution
                         activeFrameRate = box.frameRate
                         activeVideoBandwidth = box.videoBandwidth
@@ -4644,6 +4658,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 if (resumeMode != VideoResumeMode.NONE) {
                     videoResumeMode = VideoResumeMode.NONE
                     resumeVideoForSettings(resumeMode)
+                    if (streamReopenNeeded) {
+                        shouldRetry = running
+                        break
+                    }
                 }
                 // A codec that reported an error, or hangs, isn't going to
                 // produce anything again. Reopening the stream rather than
@@ -5636,7 +5654,7 @@ private class CodecInputPump(private val codec: MediaCodec) {
  * stream gets new data, so there's no backlog building up yet to correct.
  * Once the stall clears and a burst of backlog arrives, pacing it out at
  * the normal rate would just make the resulting extra latency permanent.
- * [onBacklogExceeded] is invoked (once per episode, on the submitting
+ * [onBacklogExceeded] is invoked (until it returns true, on the submitting
  * thread) when the queued backlog exceeds [AUTO_CATCHUP_THRESHOLD_US] --
  * the caller is expected to trigger the same resync a tap would, which
  * either jumps to a buffered key frame if one's available (see
@@ -5669,7 +5687,10 @@ private class MediaPacer(
     // practice to then just ignore any later change to that setting until
     // the next full reconnect) -- see updateCushion()'s own comment.
     private var cushionUs: Long,
-    private val onBacklogExceeded: () -> Unit,
+    // Returns whether a resync will follow. If not (too soon after the last
+    // one), the backlog is reported again as long as it lasts, rather than
+    // being forgotten until something else happens to cause a resync.
+    private val onBacklogExceeded: () -> Boolean,
     // boxTimeMs (the box's own original timestamp, pre-any-pts-transform)
     // threaded through purely so the caller can run the same cross-path
     // dispatch-order check against a direct-fed item as against one that
@@ -6020,6 +6041,15 @@ private class MediaPacer(
 
     private fun nowUs(): Long = System.nanoTime() / 1000
 
+    // Set before the call, not after: the resync it causes, on another
+    // thread, clears the flag again and may already be done when it returns.
+    private fun signalBacklog(): Boolean {
+        backlogSignaled = true
+        val accepted = onBacklogExceeded()
+        if (!accepted) backlogSignaled = false
+        return accepted
+    }
+
     // Diagnostic only -- how long onVideoSubmit/onAudioSubmit itself took on
     // the *previous* iteration, measured around the dispatch call below.
     // This class deliberately runs both streams through this one thread
@@ -6122,14 +6152,14 @@ private class MediaPacer(
                     // here too would just retrigger a fresh resync
                     // mid-drain.
                     if (!backlogSignaled && !videoCatchingUp && waitUs < -DISPATCH_LATE_THRESHOLD_US) {
-                        android.util.Log.d(
-                            "SlingboxPlayer",
-                            "[resync] late dispatch: %s item %dms overdue, last onXSubmit call took %dms".format(
-                                if (item.isVideo) "video" else "audio", -waitUs / 1000, lastDispatchCallUs / 1000
+                        if (signalBacklog()) {
+                            android.util.Log.d(
+                                "SlingboxPlayer",
+                                "[resync] late dispatch: %s item %dms overdue, last onXSubmit call took %dms".format(
+                                    if (item.isVideo) "video" else "audio", -waitUs / 1000, lastDispatchCallUs / 1000
+                                )
                             )
-                        )
-                        backlogSignaled = true
-                        onBacklogExceeded()
+                        }
                     }
                     if (waitUs > DISPATCH_SLICE_MS * 1000) {
                         // Not due for a while yet -- sleep one bounded
@@ -6573,8 +6603,7 @@ private class MediaPacer(
             (rawPts - oldestQueuedRawPts) - cushionUs - correctionAllowanceUs
         else 0L
         if (!backlogSignaled && excessBacklogUs > AUTO_CATCHUP_THRESHOLD_US) {
-            backlogSignaled = true
-            onBacklogExceeded()
+            signalBacklog()
         }
     }
 
