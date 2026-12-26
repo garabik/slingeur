@@ -3486,12 +3486,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // genuine SPS/PPS shows up avoids that -- see handleCompleteVideoFrame.
         fun initVideoCodecFromFirstFrame(frameBytes: ByteArray): Boolean {
             val nals = splitAnnexBNals(frameBytes)
-            val sps = nals.firstOrNull { it.first == 7 }?.second
+            val boxSps = nals.firstOrNull { it.first == 7 }?.second
             val pps = nals.firstOrNull { it.first == 8 }?.second
-            if (sps == null || pps == null) {
+            if (boxSps == null || pps == null) {
                 status("Key frame has no SPS/PPS yet; waiting for a usable one")
                 return false
             }
+            // Also used for a later FAST Settings-resume, through cachedSps.
+            val spsResult = H264Sps.withoutReordering(boxSps)
+            val sps = spsResult.sps
+            android.util.Log.d("SlingboxPlayer", "[video] ${spsResult.note}")
             // Cached for a possible FAST Settings-resume later (see
             // resumeVideoForSettings) -- not cleared here even though this
             // function can run again later in the session (a key frame's
