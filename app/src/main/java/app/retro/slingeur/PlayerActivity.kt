@@ -100,7 +100,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     @Volatile private var running = false
     private var client: SlingboxClient? = null
-    private var playThread: Thread? = null
+    @Volatile private var playThread: Thread? = null
+    // Set once the current runSession() call has a stream and working codecs,
+    // see startPlayback()'s own retry handling.
+    @Volatile private var sessionEstablished = false
+    // True from losing an established session until the next one is up, so
+    // that one can announce itself as "Reconnected".
+    @Volatile private var reconnecting = false
+    // The video codec that reported a fatal error through onError(), if any.
+    // Checked by the session's main loop, which reopens the stream for it
+    // (see there). Holds the instance rather than a flag, so an error from a
+    // codec that has been replaced since is simply ignored.
+    @Volatile private var failedVideoCodec: MediaCodec? = null
+    // Catches a video codec that hangs without reporting anything: how many
+    // frames went to it since it last returned one, and when the first of
+    // those did. Counting frames, not just time, means a missing video signal
+    // (nothing to decode) is never mistaken for a hang.
+    private val videoFramesSinceOutput = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var firstUnansweredVideoFrameAtMs = 0L
+    // How many times in a row the stream was reopened because of either of
+    // these, and when the last time was, so that a decoder that never works
+    // doesn't keep the stream restarting forever.
+    @Volatile private var videoErrorRestarts = 0
+    @Volatile private var lastVideoErrorAtMs = 0L
     private var keepAliveThread: Thread? = null
 
     private var videoCodec: MediaCodec? = null
@@ -128,7 +150,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // reconnecting from scratch. See videoResumeMode below for how the
     // actual resume happens, on the session's own thread rather than this
     // (the main) one.
-    private var settingsPending = false
+    // @Volatile: written on the main thread, also read by runSession().
+    @Volatile private var settingsPending = false
     // Set from the Settings button's own click listener (and the Menu/
     // Settings long-press paths, which route through it), before
     // SettingsActivity is even started -- tells the session thread to stop
@@ -182,6 +205,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // which of the two strategies to use. See runSession's
     // resumeVideoForSettings() for what each one actually does.
     @Volatile private var videoResumeMode = VideoResumeMode.NONE
+    // What onActivityResult() decided videoResumeMode should become. Main
+    // thread only, and handed to the session thread only once the surface is
+    // back (see onPlayerSurfaceAvailable()): publishing it right away used to
+    // make the session thread resume twice, the first time against the
+    // already released surface.
+    private var settingsResumeMode = VideoResumeMode.FAST
     // SPS/PPS extracted from the most recently started key frame, cached so
     // a FAST Settings-resume can restart the decoder immediately without
     // waiting for a fresh one from the wire -- see
@@ -1047,6 +1076,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // closing over one snapshot, since a session restart could replace it
     // in between a phase starting and its own delayed callback firing.
     private fun setAudioRampSpeed(speed: Float) {
+        if (Build.VERSION.SDK_INT < 23) return // no PlaybackParams, always plays at normal speed
         try {
             audioTrack?.playbackParams = android.media.PlaybackParams().setSpeed(speed).setPitch(1f)
         } catch (_: Exception) {
@@ -1965,7 +1995,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 box.videoSmoothness != activeVideoSmoothness ||
                 box.iframeRate != activeIframeRate ||
                 box.audioBitRate != activeAudioBitRate
-            videoResumeMode = if (changed) VideoResumeMode.PARAMS_CHANGED else VideoResumeMode.FAST
+            settingsResumeMode = if (changed) VideoResumeMode.PARAMS_CHANGED else VideoResumeMode.FAST
         }
     }
 
@@ -1988,8 +2018,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // the session's own thread via videoResumeMode), don't
             // reconnect from scratch.
             settingsPending = false
-            if (videoResumeMode == VideoResumeMode.NONE) videoResumeMode = VideoResumeMode.FAST
+            // Still set if no session was running to act on it (e.g. during a
+            // reconnect): it would pause the next session's video for good.
+            videoTeardownRequested = false
+            videoResumeMode = settingsResumeMode
+            settingsResumeMode = VideoResumeMode.FAST
         } else {
+            // Can still be set if the session ended for good while Settings
+            // was open; the new one must not take it for being open now.
+            settingsPending = false
+            videoTeardownRequested = false
             startPlayback()
         }
     }
@@ -2131,6 +2169,20 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // See controlModeActive's own field comment. Tunable -- no strong
         // reason behind 5s specifically yet, pending real testing.
         private const val CONTROL_MODE_DURATION_MS = 5000L
+        // Waits between attempts when reconnecting fails outright (e.g. a
+        // Wi-Fi outage), about a minute in all plus the attempts themselves.
+        private val RECONNECT_DELAYS_MS = longArrayOf(2_000, 4_000, 8_000, 15_000, 30_000)
+        // See videoErrorRestarts.
+        private const val MAX_VIDEO_ERROR_RESTARTS = 3
+        private const val VIDEO_ERROR_RESET_MS = 60_000L
+        // See videoFramesSinceOutput. More frames than a decoder may
+        // legitimately hold back (16, H.264's limit for reordering) before
+        // returning its first one.
+        private const val VIDEO_HANG_MIN_FRAMES = 30
+        private const val VIDEO_HANG_TIMEOUT_MS = 5_000L
+        // How long releaseSessionResources() waits for the codecs to stop.
+        // Normally takes a few ms.
+        private const val CODEC_RELEASE_TIMEOUT_MS = 1_500L
     }
 
     // See controlModeActive's own field comment. Idempotent/safe to call
@@ -2512,9 +2564,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     // ---- session ----
 
+    // False once stopPlayback() gave up waiting for the calling thread (it
+    // can be stuck in a socket connect for a while), even if a new play
+    // thread has set `running` again since.
+    private fun isCurrentPlayThread(): Boolean =
+        running && playThread === Thread.currentThread()
+
     private fun startPlayback() {
         if (running) return
         running = true
+        reconnecting = false
+        failedVideoCodec = null
+        videoErrorRestarts = 0
 
         playThread = Thread {
             try {
@@ -2530,7 +2591,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     Thread.sleep(1000)
                 } catch (_: InterruptedException) {
                 }
-                while (running) {
+                var everEstablished = false
+                var failedReconnects = 0
+                while (isCurrentPlayThread()) {
                     // Reloaded on every attempt, not just the first -- a
                     // reconnect can be triggered by a Settings-driven stream
                     // restart (e.g. a resolution change the box can't apply
@@ -2540,8 +2603,25 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // confirmed in practice (resolution change reconnected
                     // but kept playing at the old resolution).
                     val s = AppSettings.load(this)
-                    val shouldRetry = runSession(s, reuseClient = client)
-                    if (!running || !shouldRetry) break
+                    sessionEstablished = false
+                    var failure: Exception? = null
+                    val shouldRetry = try {
+                        runSession(s, reuseClient = client)
+                    } catch (e: Exception) {
+                        // Only a failure to get a session going again is
+                        // worth retrying, and only after it worked before:
+                        // on a first connect, a wrong address or the like
+                        // should be reported right away.
+                        if (sessionEstablished || !everEstablished ||
+                            failedReconnects >= RECONNECT_DELAYS_MS.size) throw e
+                        failure = e
+                        true
+                    }
+                    if (sessionEstablished) {
+                        everEstablished = true
+                        failedReconnects = 0
+                    }
+                    if (!isCurrentPlayThread() || !shouldRetry) break
                     // keepClient=true: don't log out/close the control
                     // connection here -- the next runSession() call gets a
                     // chance to reuse it (see its own reuseClient doc) and
@@ -2549,15 +2629,24 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // out. client stays non-null across this call on
                     // purpose, unlike the old behavior.
                     releaseSessionResources(keepClient = true)
-                    status("Reconnecting...")
+                    val delayMs: Long
+                    if (failure != null) {
+                        delayMs = RECONNECT_DELAYS_MS[failedReconnects]
+                        failedReconnects++
+                        android.util.Log.w("SlingboxPlayer", "Reconnect attempt $failedReconnects failed", failure)
+                        status("Reconnect failed, retrying in ${delayMs / 1000}s ($failedReconnects/${RECONNECT_DELAYS_MS.size})")
+                    } else {
+                        delayMs = 1000L
+                        status("Reconnecting...")
+                    }
                     try {
-                        Thread.sleep(1000)
+                        Thread.sleep(delayMs)
                     } catch (_: InterruptedException) {
                         break
                     }
                 }
             } catch (e: Exception) {
-                status("ERROR: $e")
+                if (isCurrentPlayThread()) status("ERROR: $e")
             } finally {
                 // If running is still true here, nobody outside this thread
                 // (stopPlayback()) asked it to stop -- it gave up on its own
@@ -2573,15 +2662,35 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // stopPlayback() already does its own teardown + toast after
                 // joining this thread, so only do it here when THIS loop is
                 // the one deciding to quit.
-                val gaveUp = running
-                running = false
+                val gaveUp = isCurrentPlayThread()
                 if (gaveUp) {
+                    running = false
                     releaseSessionResources()
                     toast("Disconnected: could not reconnect to Slingbox")
                 }
             }
         }
         playThread!!.start()
+    }
+
+    /**
+     * Stops and releases [codec] on the thread that runs its callbacks, and
+     * returns a latch that's counted down once that's done. MediaCodec isn't
+     * safe to stop on one thread while another is inside one of its callbacks:
+     * doing that corrupted a hardware decoder in practice, see
+     * pauseVideoForSettings(). A caller that stops waiting must leave the codec
+     * alone; it's still released as soon as its thread gets to it.
+     */
+    private fun releaseCodecOnItsThread(codec: MediaCodec, handler: Handler?): java.util.concurrent.CountDownLatch {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val release = Runnable {
+            try { codec.stop() } catch (_: Exception) {}
+            try { codec.release() } catch (_: Exception) {}
+            latch.countDown()
+        }
+        // No thread left to run callbacks means there's nothing to collide with.
+        if (handler == null || !handler.post(release)) release.run()
+        return latch
     }
 
     /**
@@ -2619,10 +2728,22 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         keepAliveThread?.interrupt()
         mediaPacer?.shutdown()
 
-        try { videoCodec?.stop() } catch (_: Exception) {}
-        try { videoCodec?.release() } catch (_: Exception) {}
-        try { audioCodec?.stop() } catch (_: Exception) {}
-        try { audioCodec?.release() } catch (_: Exception) {}
+        // Both started before waiting for either, so that they share one time
+        // limit: this can be the main thread.
+        val codecReleases = listOfNotNull(
+            videoCodec?.let { releaseCodecOnItsThread(it, videoCodecHandler) },
+            audioCodec?.let { releaseCodecOnItsThread(it, audioCodecHandler) }
+        )
+        val releaseDeadlineMs = System.currentTimeMillis() + CODEC_RELEASE_TIMEOUT_MS
+        try {
+            for (latch in codecReleases) {
+                val leftMs = (releaseDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0)
+                if (!latch.await(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    android.util.Log.w("SlingboxPlayer", "A codec didn't stop in time, leaving it to its own thread")
+                }
+            }
+        } catch (_: InterruptedException) {
+        }
         try { audioTrack?.stop() } catch (_: Exception) {}
         try { audioTrack?.release() } catch (_: Exception) {}
 
@@ -2764,7 +2885,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             val endpoint = SlingboxClient.parseSlingerServerHost(s.host, s.port)
             c = SlingboxClient(endpoint.host, endpoint.port, s.password, log = { status(it) })
             isSolo = false
-            start = c.openHttpVideoStream(endpoint.path)
+            start = try {
+                c.openHttpVideoStream(endpoint.path)
+            } catch (e: Exception) {
+                c.closeStream()
+                throw e
+            }
         } else if (isLocalFile) {
             // See SlingboxType.KEY_LOCAL_FILE's own comment. host/port/
             // password are meaningless here and never used; this
@@ -2790,6 +2916,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             start = try {
                 c.openLocalFileStream(input)
             } catch (e: Exception) {
+                c.closeStream()
                 status("Local file is not a valid ASF stream: $e")
                 return false
             }
@@ -2808,6 +2935,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // actually keep the control session alive, not a bug.
                     android.util.Log.d("SlingboxPlayer", "Stream-only reconnect failed, falling back to fresh login: $e")
                     try { reuseClient.closeControl() } catch (_: Exception) {}
+                    // Not worth trying to reuse again on a further attempt.
+                    client = null
                 }
             }
             if (reused != null) {
@@ -2816,14 +2945,50 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             } else {
                 status("Connecting...")
                 val fresh = SlingboxClient(s.host, s.port, s.password, log = { status(it) })
-                val ok = fresh.startSession(s.videoSource, s.resolution, s.frameRate, s.videoBandwidth, s.videoSmoothness, s.iframeRate, s.audioBitRate)
-                if (!ok) {
-                    status("Session setup failed, stat=0x${fresh.stat.toString(16)}")
-                    return false
+                // Without this, a login whose stream then didn't open would
+                // leave a session open on the box, and sockets open here.
+                fun abandonFresh() {
+                    fresh.closeStream()
+                    // Bounded wait, same as releaseSessionResources(): on a
+                    // dead connection logout() blocks until its read times out.
+                    val teardown = Thread {
+                        fresh.logout()
+                        fresh.closeControl()
+                    }
+                    teardown.start()
+                    try {
+                        teardown.join(3000)
+                    } catch (_: InterruptedException) {
+                    }
                 }
-                start = fresh.openStream(s.resolution, isSolo)
+                try {
+                    val ok = fresh.startSession(s.videoSource, s.resolution, s.frameRate, s.videoBandwidth, s.videoSmoothness, s.iframeRate, s.audioBitRate)
+                    if (!ok) {
+                        val message = "Session setup failed, stat=0x${fresh.stat.toString(16)}"
+                        // 0x2 (wrong password) and 0x2b (bricked, see
+                        // startSession()) won't get better by retrying.
+                        if (fresh.stat == 0x2 || fresh.stat == 0x2b) {
+                            abandonFresh()
+                            status(message)
+                            return false
+                        }
+                        throw java.io.IOException(message)
+                    }
+                    start = fresh.openStream(s.resolution, isSolo)
+                } catch (e: Exception) {
+                    abandonFresh()
+                    throw e
+                }
                 c = fresh
             }
+        }
+        if (!isCurrentPlayThread()) {
+            // Stopped while still connecting: stopPlayback() had no client
+            // to log out yet, so that's left to do here.
+            c.closeStream()
+            c.logout()
+            c.closeControl()
+            return false
         }
         client = c
         val info = AsfHeader.parse(start.streamHeader)
@@ -2982,7 +3147,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
                 lastFedVideoBoxTimeMs = boxTimeMs
                 lastFedVideoSource = source
-                videoPump?.submit(PendingFrame(bytes))
+                videoPump?.let {
+                    if (videoFramesSinceOutput.getAndIncrement() == 0) {
+                        firstUnansweredVideoFrameAtMs = System.currentTimeMillis()
+                    }
+                    it.submit(PendingFrame(bytes))
+                }
             }
         }
         var lastFedAudioBoxTimeMs: Long? = null
@@ -3132,7 +3302,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // invalid. Checked first thing in the video branch below to skip
         // all video handling entirely until resumeVideoForSettings()
         // explicitly says otherwise.
-        var videoSettingsPaused = false
+        //
+        // Starts true if Settings is open already, i.e. this is a reconnect
+        // that happened behind it, with no surface to show video on.
+        var videoSettingsPaused = settingsPending
         // codec.start() succeeding (see initVideoCodecFromFirstFrame) doesn't
         // guarantee it ever actually decodes anything -- e.g. if SPS/PPS
         // extraction from the first key frame failed below, some decoders
@@ -3326,7 +3499,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // change, which goes through the PARAMS_CHANGED path instead).
             cachedSps = sps
             cachedPps = pps
-            setupVideoCodec(vWidth, vHeight, s.videoDecoder, s.lowLatencyHint, "initVideoCodecFromFirstFrame")
+            // Reloaded, not taken from the session-start snapshot: this also
+            // runs on return from Settings, where either may have changed.
+            val fresh = AppSettings.load(this)
+            setupVideoCodec(vWidth, vHeight, fresh.videoDecoder, fresh.lowLatencyHint, "initVideoCodecFromFirstFrame")
             videoCodec!!.start()
             videoCodecReady = true
             // Not "noVideoImage.visibility = GONE" here -- codec.start()
@@ -4055,6 +4231,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // and tear the whole session down -- a real, concrete way the
             // intermittent "disconnects on resume" seen in practice could
             // happen, independent of whether stream parameters changed.
+            // The decoder may just have been changed, so it gets a fresh start.
+            videoErrorRestarts = 0
             try {
                 pauseVideoForSettings()
                 // pauseVideoForSettings() just released whatever codec
@@ -4075,6 +4253,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 videoCodecThread = HandlerThread("video-codec-callbacks").also { it.start() }
                 videoCodecHandler = Handler(videoCodecThread!!.looper)
                 if (mode == VideoResumeMode.PARAMS_CHANGED) {
+                    // They describe the old stream, so a later FAST resume
+                    // must not combine them with the new dimensions.
+                    cachedSps = null
+                    cachedPps = null
+                    cachedKeyFrameBytes = null
                     val box = AppSettings.activeBox(this)
                     if (box != null) {
                         c.setVideoParameters(box.resolution, box.frameRate, box.videoBandwidth, box.videoSmoothness, box.iframeRate, box.audioBitRate)
@@ -4353,6 +4536,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             videoCodecReady = false
             videoStarted = false
             videoAccum.reset()
+            // They describe the stream before the restart -- see the same
+            // clearing in resumeVideoForSettings().
+            cachedSps = null
+            cachedPps = null
+            cachedKeyFrameBytes = null
             // Same reasoning as pauseVideoForSettings()'s own identical
             // call -- the codec is gone, so there's no in-flight output
             // left to desync against.
@@ -4405,6 +4593,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
 
         var shouldRetry = false
+        var realignmentFailed = false
+        sessionEstablished = true
+        if (reconnecting) {
+            reconnecting = false
+            toast("Reconnected")
+        }
         try {
             while (running) {
                 if (resyncRequested) {
@@ -4447,6 +4641,50 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     videoResumeMode = VideoResumeMode.NONE
                     resumeVideoForSettings(resumeMode)
                 }
+                // A codec that reported an error, or hangs, isn't going to
+                // produce anything again. Reopening the stream rather than
+                // just creating a new codec: that normally delivers a key
+                // frame at once, while waiting for the next one took 9-20s in
+                // practice.
+                val currentCodec = videoCodec
+                val codecFailed = currentCodec != null && failedVideoCodec === currentCodec
+                failedVideoCodec = null
+                val codecHung = currentCodec != null &&
+                    videoFramesSinceOutput.get() >= VIDEO_HANG_MIN_FRAMES &&
+                    System.currentTimeMillis() - firstUnansweredVideoFrameAtMs > VIDEO_HANG_TIMEOUT_MS
+                if (codecFailed || codecHung) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastVideoErrorAtMs > VIDEO_ERROR_RESET_MS) videoErrorRestarts = 0
+                    lastVideoErrorAtMs = now
+                    android.util.Log.w(
+                        "SlingboxPlayer",
+                        "[video] decoder %s: %d frames without output, %d waiting, stream reopened %d of %d times".format(
+                            if (codecFailed) "failed" else "hangs", videoFramesSinceOutput.get(),
+                            videoPump?.pendingCount ?: 0, videoErrorRestarts, MAX_VIDEO_ERROR_RESTARTS
+                        )
+                    )
+                    if (videoErrorRestarts < MAX_VIDEO_ERROR_RESTARTS) {
+                        videoErrorRestarts++
+                        shouldRetry = running
+                        if (isCurrentPlayThread()) {
+                            reconnecting = true
+                            toast("Video decoder ${if (codecFailed) "error" else "stuck"}, restarting the stream...")
+                        }
+                        break
+                    }
+                    // Released, and video skipped from here on, until a
+                    // return from Settings sets it up again: otherwise its
+                    // unprocessed frames would pile up in memory.
+                    try {
+                        pauseVideoForSettings()
+                    } catch (e: Exception) {
+                        android.util.Log.e("SlingboxPlayer", "releasing the failed video decoder failed", e)
+                    }
+                    noVideoShown = true
+                    runOnUiThread { noVideoImage.visibility = android.view.View.VISIBLE; syncStatusVisibility() }
+                    status("Video decoder keeps failing, playing audio only")
+                    toast("Video decoder keeps failing, try another one in Settings")
+                }
                 val more = c.readAndDemuxPacket(
                     start.packetSize, isSolo,
                     onFormatRestart = {
@@ -4486,6 +4724,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         }
                     },
                     onAsfResyncFailed = {
+                        realignmentFailed = true
                         toast("Video format restarted, stream realignment failed; reconnecting")
                     }
                 ) { e ->
@@ -4615,6 +4854,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     // a genuine connection failure, not the activity being
                     // backgrounded.
                     shouldRetry = running
+                    // A local file just ended and starts over, nothing to
+                    // announce.
+                    if (isCurrentPlayThread() && !isLocalFile) {
+                        reconnecting = true
+                        // A failed realignment already showed its own toast.
+                        if (!realignmentFailed) {
+                            toast(if (c.streamTimedOut) "Connection timed out, reconnecting..." else "Connection dropped, reconnecting...")
+                        }
+                    }
                     break
                 }
             }
@@ -4643,7 +4891,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         if (detailedLogsEnabled) {
             android.util.Log.d("SlingboxPlayer", "[video] setupVideoCodec called by $caller (lowLatencyHint=$lowLatencyHint)")
         }
-        val codec = createVideoDecoder(decoderMode)
+        val codec = createCodecFor(videoCodecHandler!!) { createVideoDecoder(decoderMode) }
         lastVideoDecoderName = codec.name
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         if (lowLatencyHint) {
@@ -4680,11 +4928,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // actually need to trigger in practice.
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, (width * height).coerceAtLeast(256 * 1024))
         val pump = CodecInputPump(codec)
-        codec.setCallback(object : MediaCodec.Callback() {
+        setCodecCallback(codec, videoCodecHandler!!, object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                 pump.onInputBufferAvailable(index)
             }
             override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                videoFramesSinceOutput.set(0)
                 // Popped before releasing, in decode order -- see
                 // videoPtsMatcher's own field comment. Null is expected if
                 // this output somehow doesn't correspond to a tracked
@@ -4806,11 +5055,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                android.util.Log.e("SlingboxPlayer", "[video] codec error: errorCode=${e.errorCode} diagnosticInfo=${e.diagnosticInfo}", e)
+                val errorCode = if (Build.VERSION.SDK_INT >= 23) e.errorCode.toString() else "n/a"
+                android.util.Log.e("SlingboxPlayer", "[video] codec error: errorCode=$errorCode diagnosticInfo=${e.diagnosticInfo}", e)
                 status("Video codec error: $e")
+                failedVideoCodec = mc
             }
             override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {}
-        }, videoCodecHandler)
+        })
         try {
             codec.configure(format, surfaceView.holder.surface, null, 0)
         } catch (e: Exception) {
@@ -4846,8 +5097,28 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             throw e
         }
+        videoFramesSinceOutput.set(0)
         videoCodec = codec
         videoPump = pump
+    }
+
+    // MediaCodec.setCallback() can only be told which thread to call back on
+    // since API 23. Before that it's whichever thread created the codec (the
+    // main one, if that thread has no looper), so there the codec has to be
+    // created on [handler]'s own thread. These two belong together.
+    private fun createCodecFor(handler: Handler, create: () -> MediaCodec): MediaCodec {
+        if (Build.VERSION.SDK_INT >= 23) return create()
+        val task = java.util.concurrent.FutureTask { create() }
+        check(handler.post(task)) { "Codec callback thread is gone" }
+        try {
+            return task.get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause as? Exception ?: e)
+        }
+    }
+
+    private fun setCodecCallback(codec: MediaCodec, handler: Handler, callback: MediaCodec.Callback) {
+        if (Build.VERSION.SDK_INT >= 23) codec.setCallback(callback, handler) else codec.setCallback(callback)
     }
 
     /**
@@ -4896,7 +5167,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun setupAudioCodec(sampleRate: Int, channels: Int) {
-        val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        val codec = createCodecFor(audioCodecHandler!!) {
+            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        }
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels)
         val asc = AacConfig.buildAacLcAsc(sampleRate, channels)
         format.setByteBuffer("csd-0", ByteBuffer.wrap(asc))
@@ -4944,7 +5217,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val bytesPerFrame = channels * 2 // ENCODING_PCM_16BIT
 
         val pump = CodecInputPump(codec)
-        codec.setCallback(object : MediaCodec.Callback() {
+        setCodecCallback(codec, audioCodecHandler!!, object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                 pump.onInputBufferAvailable(index)
             }
@@ -4973,7 +5246,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 status("Audio codec error: $e")
             }
             override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {}
-        }, audioCodecHandler)
+        })
         codec.configure(format, null, null, 0)
         audioCodec = codec
         audioPump = pump

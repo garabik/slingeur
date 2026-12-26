@@ -52,6 +52,12 @@ class SlingboxClient(
 
     @Volatile var stopRequested = false
 
+    // Whether readAndDemuxPacket() last returned false because nothing arrived
+    // for the socket's whole read timeout, as opposed to the connection being
+    // closed. Only tells the user which of the two happened.
+    @Volatile var streamTimedOut = false
+        private set
+
     companion object {
         // Fixed "random" challenge used by the reference server. The box doesn't
         // care that it's not actually random -- the dynamic key derivation mixes
@@ -457,6 +463,11 @@ class SlingboxClient(
         sendCmd(0x89, payload)
     }
 
+    // Synchronized as a whole (sendCmd() alone already is): otherwise the
+    // drain below could swallow the response to a command another thread
+    // (an IR keypress) sent in between, leaving that one blocked, holding the
+    // lock, until its read times out.
+    @Synchronized
     fun keepAlive() {
         sendCmd(0x66, ByteArray(0))
         // Drain any unsolicited bytes the box may have sent, same as the reference's
@@ -508,6 +519,14 @@ class SlingboxClient(
 
     // ---- A/V stream: open, read header, decrypt data packets (Solo/ProHD path) ----
 
+    private fun resetDecryptCarry() {
+        tbd = 0
+        dco = ByteArray(0)
+        bco = 0
+        bts = 0
+        pendingTailStreamNumber = -1
+    }
+
     data class StreamStart(val streamHeader: ByteArray, val packetSize: Int)
 
     /**
@@ -520,6 +539,10 @@ class SlingboxClient(
      */
     fun openStream(resolution: Int, solo: Boolean): StreamStart {
         log("Opening stream channel ...")
+        // This client may be reused after an earlier stream, which can have
+        // timed out, or been left in the middle of a frame.
+        streamTimedOut = false
+        resetDecryptCarry()
         val s = slingOpen("Stream", sid)
         streamSocket = s
         streamIn = s.getInputStream()
@@ -849,11 +872,7 @@ class SlingboxClient(
                     // whatever real packet comes next (inline-resynced or
                     // picked up fresh after a reconnect) -- drop it so a
                     // later entry's decrypt can't be fed stale bytes.
-                    tbd = 0
-                    dco = ByteArray(0)
-                    bco = 0
-                    bts = 0
-                    pendingTailStreamNumber = -1
+                    resetDecryptCarry()
                     onFormatRestart()
                     val header = resyncToNextAsfBoundary(sIn, raw)
                     if (header != null) {
@@ -882,6 +901,7 @@ class SlingboxClient(
             }
         } catch (e: Exception) {
             if (!stopRequested) log("Error reading/processing stream packet: $e")
+            streamTimedOut = e is java.net.SocketTimeoutException
             false
         }
     }
