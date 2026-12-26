@@ -100,6 +100,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var irFlashHideRunnable: Runnable? = null
     private var brightnessFeedbackHideRunnable: Runnable? = null
     private lateinit var irGrid: android.view.View
+    private lateinit var irGridContent: android.view.View
     private lateinit var customButton: Button
     private lateinit var customGrid: android.widget.GridLayout
     private lateinit var rootFrame: android.view.View
@@ -822,6 +823,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 pacer.videoCatchUpActive = !avOffsetSec.isNaN() && avOffsetSec > (
                     if (pacer.videoCatchUpActive) VIDEO_CATCH_UP_RELEASE_SEC else VIDEO_CATCH_UP_THRESHOLD_SEC
                     )
+                // See videoCatchUpOffsetSec's own field comment -- written
+                // every tick regardless of the flag above, a plain NaN
+                // included (the dispatch loop never reads this unless
+                // videoCatchUpActive is also true, which it never is at
+                // the same time avOffsetSec is NaN).
+                pacer.videoCatchUpOffsetSec = avOffsetSec
             }
             // Plain KB, not a percentage of some "full" baseline -- a
             // percentage was tried and didn't read as useful in practice:
@@ -1146,6 +1153,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var lastTapUpAtMs = 0L
     private var lastTapUpX = 0f
     private var lastTapUpY = 0f
+    // When showControls() last made the remote visible -- see
+    // isLikelyDoubleTapOnFreshRemote()'s own comment for why.
+    private var remoteShownAtMs = 0L
 
     private val SETTINGS_REQUEST_CODE = 1001
 
@@ -1173,6 +1183,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         clockView = findViewById(R.id.clockView)
         brightnessFeedbackView = findViewById(R.id.brightnessFeedbackView)
         irGrid = findViewById(R.id.irGrid)
+        irGridContent = findViewById(R.id.irGridContent)
         customButton = findViewById(R.id.customButton)
         customGrid = findViewById(R.id.customGrid)
         // Default: the remote's buttons are NOT reachable by D-pad focus-
@@ -1235,7 +1246,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         )
         rootFrame.setOnTouchListener { view, event -> onRootTouch(view, event) }
-        settingsButton.setOnClickListener {
+        setRemoteClickListener(settingsButton) {
             // See settingsPending's own comment -- lets the stream (network
             // session, audio decode/playback) keep running underneath
             // instead of a full logout+reconnect while Settings is up.
@@ -1258,8 +1269,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
             startActivityForResult(Intent(this, SettingsActivity::class.java), SETTINGS_REQUEST_CODE)
         }
-        aspectButton.setOnClickListener { cycleAspectRatio() }
-        reloginButton.setOnClickListener {
+        setRemoteClickListener(aspectButton) { cycleAspectRatio() }
+        setRemoteClickListener(reloginButton) {
             // stopPlayback() blocks briefly (bounded joins) same as
             // quitButton's own click handler -- fine inline on the main
             // thread. The 2s wait itself goes on its own throwaway thread
@@ -1275,7 +1286,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 runOnUiThread { startPlayback() }
             }.start()
         }
-        quitButton.setOnClickListener {
+        setRemoteClickListener(quitButton) {
             // stopPlayback() -> releaseSessionResources() already does a
             // proper client.logout() before closing the socket, same as any
             // other teardown -- just also finish the Activity afterward
@@ -1283,7 +1294,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             stopPlayback()
             finish()
         }
-        customButton.setOnClickListener { toggleCustomGrid() }
+        setRemoteClickListener(customButton) { toggleCustomGrid() }
+        // irGridContent's own android:clickable="true" (see its layout
+        // comment) absorbs a tap landing on a gap between buttons as a
+        // plain, no-op click by default -- confirmed in practice as a
+        // second blind spot for double-tap-to-unzoom, same root cause as
+        // wireIrButtons()'s own: the first tap's showControls() reveals
+        // the remote, and a second tap landing on *empty* space within it
+        // (not on any Button) used to just get silently absorbed here
+        // instead of resetting zoom, since isLikelyDoubleTapOnFreshRemote()
+        // was previously only ever checked from an actual Button's click
+        // listener.
+        setRemoteClickListener(irGridContent) {}
 
         // Every Button under irGrid carries its IR code(s) as android:tag
         // (a plain Int, or a comma-separated list for macro buttons like
@@ -1405,10 +1427,37 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    // Double-tap-to-unzoom's own blind spot: onTap()'s first tap shows the
+    // remote, which can land this second tap directly on something that
+    // wasn't there an instant ago -- a Button (wireIrButtons()'s own click
+    // listener) or just empty space within the remote's layout
+    // (irGridContent's own click listener, wired right alongside
+    // wireIrButtons(irGrid) in onCreate()). Either way Android dispatches
+    // the click to whichever of those it landed on directly, never
+    // reaching onRootTouch/isDoubleTap() at all, so the gesture read as
+    // "show remote, then press/absorb whatever happened to be underneath"
+    // instead of a double-tap. Checked from both rather than threading
+    // the raw touch coordinates isDoubleTap() itself wants through a
+    // plain View.OnClickListener (neither a Button's nor a plain View's
+    // click callback carries them) -- "the remote was just shown, and
+    // we're still zoomed" is already a strong enough signal on its own.
+    // Only while actually zoomed (nothing to reset otherwise) and only
+    // within the same double-tap timeout isDoubleTap() itself uses, so an
+    // ordinary, deliberate button press (or tap on a gap) well after the
+    // remote settled in is never affected.
+    private fun isLikelyDoubleTapOnFreshRemote(): Boolean =
+        zoomScale > 1f && System.currentTimeMillis() - remoteShownAtMs <= ViewConfiguration.getDoubleTapTimeout()
+
+    // For anything clickable on the remote that can already be on screen the
+    // instant it's shown.
+    private fun setRemoteClickListener(view: android.view.View, action: () -> Unit) {
+        view.setOnClickListener { if (isLikelyDoubleTapOnFreshRemote()) resetZoom() else action() }
+    }
+
     private fun wireIrButtons(view: android.view.View) {
         if (view is Button) {
             val tag = view.tag as? String
-            if (tag != null) view.setOnClickListener { sendIr(tag) }
+            if (tag != null) setRemoteClickListener(view) { sendIr(tag) }
         } else if (view is android.view.ViewGroup) {
             for (i in 0 until view.childCount) wireIrButtons(view.getChildAt(i))
         }
@@ -1767,6 +1816,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // means the remote's buttons simply aren't focus-search candidates at
     // all in that case -- arrow keys/letters still reach onKeyDown.
     private fun showControls(dpadFocus: Boolean = false) {
+        // See wireIrButtons()'s own double-tap-to-unzoom check.
+        remoteShownAtMs = System.currentTimeMillis()
         irGrid.visibility = android.view.View.VISIBLE
         // See customGrid's own layout comment -- always starts collapsed
         // on a fresh show, regardless of whatever toggleCustomGrid() last
@@ -5438,6 +5489,47 @@ private class MediaPacer(
         // wait the whole time. Short enough to make that invisible in
         // practice, long enough not to turn this into a busy-loop.
         private const val DISPATCH_SLICE_MS = 50L
+        // videoCatchUpActive's own field comment described "dispatch as
+        // fast as it's arrived" as unconditionally safe, since it never
+        // asks for anything not already sitting in this queue -- true for
+        // the decoder/network, but confirmed in practice (logcat54.txt) as
+        // not true for the *measurement*: dispatching an entire backlog in
+        // one burst (sub-millisecond spacing between items, decode/render
+        // happening about as fast as the dispatch loop can call
+        // onVideoSubmit) can finish well inside a single debugTick
+        // interval, snapping lastRenderedVideoPtsMs from "behind" to
+        // "ahead" in one jump rather than closing the gap gradually --
+        // which flips avOffsetSec's own sign hard enough to drop
+        // videoCatchUpActive again immediately, and the backlog (whatever
+        // was producing it -- bursty arrival, not decode throughput;
+        // logcat54.txt's own vPending stayed at 0 throughout) rebuilds and
+        // retriggers it a second or so later. A steady ~1s limit cycle,
+        // not noise -- confirmed by the tick log alternating sign on
+        // nearly every single tick for 20+ seconds straight.
+        //
+        // VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER caps how much faster than
+        // real-time a video item's own wait gets shortened to while
+        // catching up, instead of skipping the wait outright -- draining
+        // at a bounded multiple takes the backlog's own real duration
+        // divided by (multiplier - 1) to clear, spanning several ticks
+        // for a backlog sized like logcat54.txt's own (several hundred ms
+        // to a couple of seconds, going by its backlogKB readings), so
+        // avOffsetSec gets to evolve smoothly across those ticks instead
+        // of snapping through zero in one.
+        private const val VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER = 2.0
+        // How much further over PlayerActivity's own
+        // VIDEO_CATCH_UP_THRESHOLD_SEC videoCatchUpOffsetSec needs to read
+        // before the speed multiplier above ramps all the way up to its
+        // own cap -- a flat multiplier applied the instant catch-up
+        // engages would re-introduce a milder version of the same
+        // problem (a small, just-over-threshold backlog still getting
+        // yanked at the full 2x rate it doesn't need), so this scales
+        // linearly from 1x (no speedup at all, right at the threshold)
+        // up to the cap as the measured offset grows -- a plain per-call
+        // calculation from the current offset, not anything accumulated
+        // across calls, since (unlike audioScheduleCorrectionUs) there's
+        // no direction here to overshoot and reverse away from.
+        private const val VIDEO_CATCH_UP_SPEED_RAMP_SEC = 1.0
         // How long the *second* phase of startCushionRamp()'s deliberate-
         // delay reduction (the final few frames' worth, after the flat
         // RAMP_PHASE1_SPEED phase below has closed most of the deficit --
@@ -5639,9 +5731,18 @@ private class MediaPacer(
     // audioScheduleCorrectionUs's own comment for the sign convention),
     // not a one-shot trigger like fastDrain above and deliberately with no
     // matching self-clear: while true, every *video* item -- never audio,
-    // see the dispatch loop below -- skips its own normal wait and
-    // dispatches as soon as the loop reaches it, regardless of whether its
-    // scheduled ptsUs has actually arrived yet.
+    // see the dispatch loop below -- gets its own normal wait shortened by
+    // a bounded, offset-proportional factor (see
+    // VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own comment), rather than
+    // skipping the wait outright regardless of its scheduled ptsUs the way
+    // this used to. Confirmed in practice (logcat54.txt) as a real
+    // problem with the old, unconditional-skip version: dumping an entire
+    // backlog in one burst could finish well inside a single debugTick
+    // interval, overshooting avOffsetSec's own measurement hard enough in
+    // the other direction to drop this flag again immediately -- a steady
+    // ~1s limit cycle for as long as whatever was producing the backlog
+    // (bursty arrival, going by that capture's own vPending staying at 0
+    // throughout -- not a decode-throughput shortfall) kept recurring.
     //
     // Safe in a way advancing video's own schedule (see
     // audioScheduleCorrectionUs's own comment) wasn't: this only ever
@@ -5656,6 +5757,15 @@ private class MediaPacer(
     // not an unbounded demand, since it can never dispatch faster than
     // real content actually arrives either way.
     @Volatile var videoCatchUpActive = false
+    // The raw avOffsetSec reading that set videoCatchUpActive above, on
+    // the same tick -- see VIDEO_CATCH_UP_SPEED_RAMP_SEC's own comment for
+    // why the dispatch loop needs the actual magnitude, not just the
+    // on/off boolean, to pick how fast "catching up" should actually run.
+    // Written unconditionally alongside videoCatchUpActive every tick
+    // (not just while it's true), but only ever read by the dispatch loop
+    // while that flag is also true, so a stale value sitting here the
+    // rest of the time is never actually acted on.
+    @Volatile var videoCatchUpOffsetSec = 0.0
     // Mirrors PlayerActivity's own detailedLogsEnabled (see its field
     // comment) -- set from outside right after construction and whenever
     // that setting changes, the same way videoCatchUpActive above is kept
@@ -5759,24 +5869,45 @@ private class MediaPacer(
                     }
                     continue
                 }
-                // videoCatchUpActive only ever bypasses the wait for a
+                // videoCatchUpActive only ever shortens the wait for a
                 // video item -- an audio item popped here (even while it's
                 // true) still goes through the normal wait/backlog-check
-                // path below untouched, exactly like the "don't touch
-                // audio" ask above. Since the queue always returns the
-                // single globally-earliest-pts item across both streams,
-                // skipping this video item's own wait can never dispatch
-                // it ahead of some other, still-queued item with an even
-                // earlier pts -- nothing smaller than it is left in the
-                // queue to jump ahead of.
-                val skipWait = fastDrain || (item.isVideo && videoCatchUpActive)
+                // path below completely untouched, exactly like the
+                // "don't touch audio" ask above. Since the queue always
+                // returns the single globally-earliest-pts item across
+                // both streams, shortening this video item's own wait can
+                // never dispatch it ahead of some other, still-queued item
+                // with an even earlier pts -- nothing smaller than it is
+                // left in the queue to jump ahead of.
+                val videoCatchingUp = item.isVideo && videoCatchUpActive
+                val skipWait = fastDrain
                 if (!skipWait) {
-                    val waitUs = item.ptsUs - nowUs()
-                    // Skipped during fastDrain/videoCatchUpActive itself
-                    // (see `skipWait` just above) -- that's already an
-                    // active catch-up in progress, so checking here too
-                    // would just retrigger a fresh resync mid-drain.
-                    if (!backlogSignaled && waitUs < -DISPATCH_LATE_THRESHOLD_US) {
+                    val rawWaitUs = item.ptsUs - nowUs()
+                    // See VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own
+                    // comment -- shortens (never zeroes) a catching-up
+                    // video item's own wait by a bounded, offset-
+                    // proportional factor instead of skipping it outright,
+                    // so a real backlog closes gradually across several
+                    // ticks rather than being dumped into the decoder all
+                    // at once. Recomputed fresh every loop iteration (not
+                    // cached once per catch-up episode), so it keeps
+                    // tracking videoCatchUpOffsetSec as that updates on
+                    // each debugTick, easing off smoothly as the real
+                    // offset shrinks rather than holding the same speed
+                    // until the episode ends outright.
+                    val waitUs = if (videoCatchingUp && rawWaitUs > 0) {
+                        val speed = (1.0 + videoCatchUpOffsetSec / VIDEO_CATCH_UP_SPEED_RAMP_SEC *
+                            (VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER - 1.0)).coerceIn(1.0, VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER)
+                        (rawWaitUs / speed).toLong()
+                    } else {
+                        rawWaitUs
+                    }
+                    // Skipped during fastDrain/videoCatchingUp itself (see
+                    // `skipWait`/`videoCatchingUp` just above) -- that's
+                    // already an active catch-up in progress, so checking
+                    // here too would just retrigger a fresh resync
+                    // mid-drain.
+                    if (!backlogSignaled && !videoCatchingUp && waitUs < -DISPATCH_LATE_THRESHOLD_US) {
                         android.util.Log.d(
                             "SlingboxPlayer",
                             "[resync] late dispatch: %s item %dms overdue, last onXSubmit call took %dms".format(
@@ -5813,7 +5944,7 @@ private class MediaPacer(
                         }
                     }
                 }
-                // Actually due now (or skipWait) -- remove and dispatch it.
+                // Actually due now (or skipWait, i.e. fastDrain) -- remove and dispatch it.
                 // Re-polling rather than reusing `item` by reference: the
                 // queue is a PriorityBlockingQueue, so this poll() is always
                 // safe regardless of what else touched the queue between
