@@ -2296,8 +2296,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // misread as a channel swipe.
                 if (zoomScale > 1f) {
                     panActive = true
-                    panLastX = event.x
-                    panLastY = event.y
+                    // The lifting finger is still part of this event. The next
+                    // ones' event.x/y are those of the first finger left, so
+                    // panning has to continue from there, not from here.
+                    val remaining = if (event.actionIndex == 0) 1 else 0
+                    panLastX = event.getX(remaining)
+                    panLastY = event.getY(remaining)
                 }
                 lastMultiTouchAt = System.currentTimeMillis()
             }
@@ -2343,7 +2347,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             MotionEvent.ACTION_UP -> {
                 if (panActive) {
                     val slop = ViewConfiguration.get(this).scaledTouchSlop
-                    if (Math.abs(event.x - touchDownX) < slop && Math.abs(event.y - touchDownY) < slop) {
+                    // Same cooldown as below: the last finger of a pinch can
+                    // happen to lift where the first one touched down.
+                    if (System.currentTimeMillis() - lastMultiTouchAt >= PINCH_COOLDOWN_MS &&
+                        Math.abs(event.x - touchDownX) < slop && Math.abs(event.y - touchDownY) < slop) {
                         // panActive is only ever true while zoomed (see its
                         // own field comment), so this is exactly "a confirmed
                         // tap while zoomed in" -- the one place
