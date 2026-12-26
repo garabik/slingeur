@@ -812,14 +812,13 @@ class SlingboxClient(
     fun readAndDemuxPacket(
         pksize: Int,
         solo: Boolean,
-        // Invoked (on this same call, before returning false -- see below)
+        // Invoked (on this same call, before the realignment attempt below)
         // whenever this packet turned out to be the Solo wire protocol's
         // own in-band "format restart" marker, or a later packet that
         // looked like the stream had gone misaligned following one (see
         // processSoloMsg's own SoloResult.Restart, and its own comment on
         // the length<0 check for why the two get treated the same way).
-        // Lets the caller reset its own decoder state before the stream
-        // gets reopened just below.
+        // Lets the caller reset its own decoder state first.
         onFormatRestart: () -> Unit = {},
         // Fired right after a successful resyncToNextAsfBoundary(), with
         // the box's own freshly-found ASF Header Object bytes -- the
@@ -893,7 +892,7 @@ class SlingboxClient(
      * processSoloMsg's SoloResult.Restart), while searching inline for the
      * box's own ASF Data Object GUID -- the exact same boundary openStream()
      * finds on first connect. A real ASF header has come in at a few hundred
-     * bytes in every capture seen so far (openHttpVideoStream's own comment
+     * bytes in every capture seen so far (readStandardAsfHeader's own comment
      * notes 582 in one); this is a deliberately generous multiple of that,
      * not a measured limit.
      */

@@ -34,29 +34,22 @@ import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.PriorityBlockingQueue
 
 /**
- * Real-time low-latency player: logs into the Slingbox (same session setup as
- * [MainActivity]'s capture mode), then demuxes the decrypted ASF data packets by
- * Stream Number and feeds H.264 Annex-B frames / raw AAC frames straight into
- * MediaCodec -- no MediaExtractor, no container remux, no ExoPlayer. Both audio
- * and video normally pace through one shared queue against the box's own real
- * timestamps (see [MediaPacer]), so the deliberate buffer cushion delays both
- * streams by exactly the same amount and can never itself skew them apart.
+ * Real-time low-latency player: logs into the Slingbox, then demuxes the
+ * decrypted ASF data packets by Stream Number and feeds H.264 Annex-B frames /
+ * raw AAC frames straight into MediaCodec -- no MediaExtractor, no container
+ * remux, no ExoPlayer. Both audio and video normally pace through one shared
+ * queue against the box's own real timestamps (see [MediaPacer]), so the
+ * deliberate buffer cushion delays both streams by exactly the same amount and
+ * can never itself skew them apart.
  *
  * The AAC config is synthesized from the header's real sample-rate/channel
- * fields rather than the box's own WAVEFORMATEX extra-data bytes, which were
- * confirmed (via ffprobe/ffmpeg forensics on a real capture) to not be a usable
- * AudioSpecificConfig. See AsfHeader.kt.
+ * fields rather than read from the box's own WAVEFORMATEX extra data. See
+ * AsfHeader.kt for why.
  *
- * Tapping the video: shows a debug overlay (resolution, buffer backlog, an
- * aspect-ratio toggle, a settings button) and forces an immediate resync --
- * see [PlayerActivity.doResync] for what that actually does now (jumps to a
- * buffered key frame if there is one, otherwise fast-drains the backlog
- * without discarding anything and accepts whatever comes next rather than
- * waiting for a fresh key frame -- waiting was tried and froze video on
- * every tap in the common case, confirmed in practice). There's only one
- * tap gesture right now; a future remote-control input could trigger resync
- * without also toggling the overlay if that split turns out to matter in
- * practice.
+ * Tapping the video toggles the on-screen remote and top bar and, unless
+ * "Controlling mode" is Never, starts or extends control mode, which includes
+ * a resync -- see [PlayerActivity.enterOrExtendControlMode] and doResync()
+ * inside runSession(). While zoomed in, a double tap resets the zoom.
  */
 class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
@@ -192,16 +185,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // SPS/PPS extracted from the most recently started key frame, cached so
     // a FAST Settings-resume can restart the decoder immediately without
     // waiting for a fresh one from the wire -- see
-    // initVideoCodecFromFirstFrame and resumeVideoForSettings. Written on
-    // the session's own thread, read from onActivityResult on the main
-    // thread -- @Volatile for cross-thread visibility, same as the
-    // active* fields below.
+    // initVideoCodecFromFirstFrame and resumeVideoForSettings. Only ever
+    // touched on the session's own thread.
     @Volatile private var cachedSps: ByteArray? = null
     @Volatile private var cachedPps: ByteArray? = null
     // The most recent key frame's own slice data (SPS/PPS already stripped,
     // same form as handleCompleteVideoFrame's own "toSend"), refreshed on
     // every key frame seen during normal playback -- unlike cachedSps/
-    // cachedPps above, which only ever get set once, at cold start. Fed to
+    // cachedPps above, which are only set when the codec is cold-started. Fed to
     // the decoder immediately on a FAST Settings-resume, right after the
     // CSD, so it has an actual, self-contained reference picture to decode
     // against from the very first delta frame onward, instead of the
@@ -218,7 +209,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // SET_VIDEO_PARAMETERS was actually sent for this session -- compared
     // against the active box after Settings closes to decide whether
     // anything stream-affecting actually changed (see onActivityResult).
-    // Same cross-thread read/write pattern as cachedSps/cachedPps above.
+    // Written on the session's own thread, read on the main thread, hence
+    // @Volatile.
     @Volatile private var activeResolution = -1
     @Volatile private var activeFrameRate = -1
     @Volatile private var activeVideoBandwidth = -1
@@ -271,13 +263,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // above (only ever read from the main-thread-driven debugTick), the
     // gated call sites run on the demux/session thread, the codec callback
     // thread, and MediaPacer's own dispatch thread. Refreshed in
-    // applyDebugVisibility() alongside debugMessagesEnabled -- see its own
-    // comment for why that hook (not also resumeVideoForSettings(), unlike
-    // activePacingEnabled/activeControllingMode) is enough here: this only
-    // gates logging, never playback behavior, so there's no equivalent
-    // "picking up a settings change without needing a reconnect" problem
-    // to solve beyond what onResume() already gives every other screen-only
-    // preference.
+    // applyDebugVisibility(), i.e. on every onResume(), alongside
+    // debugMessagesEnabled: this only gates logging, never playback behavior,
+    // so it needs no handling in resumeVideoForSettings() the way
+    // activePacingEnabled/activeControllingMode do.
     @Volatile private var detailedLogsEnabled = false
     // Last physical key event seen by onKeyDown, shown on the debug row
     // when debug is on -- handy for checking what keyCode a given remote
@@ -316,9 +305,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // How far behind (avOffsetSec, positive = video behind -- see
     // MediaPacer.audioScheduleCorrectionUs's own comment for the sign
     // convention) before debugTick engages MediaPacer.videoCatchUpActive.
-    // Deliberately small, well under the 1.5s hard-resync trigger -- see
-    // videoCatchUpActive's own field comment for why engaging this
-    // early/often has no real downside, unlike a resync.
+    // Deliberately small, well under the 1.5s hard-resync trigger. Not free
+    // of side effects, though: see the comment at its use in debugTick.
     private val VIDEO_CATCH_UP_THRESHOLD_SEC = 0.15
     // Release threshold for videoCatchUpActive's own hysteresis -- see its
     // engage/release check below. Lower than the engage threshold on
@@ -528,10 +516,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // regardless of where the backlog is physically sitting, so
             // reusing it as the trigger needs no separate decode-side
             // instrumentation. Reuses the exact same doResync() a network
-            // stall already triggers, including flushing audio -- not
-            // actually necessary here (audio was never behind), but
-            // harmless, and far simpler than building a video-only drop
-            // path just for this. now - lastResyncAtMs is a plain cooldown
+            // stall already triggers. That may flush audio too (when there's a
+            // buffered key frame to jump to) -- not actually necessary here
+            // (audio was never behind), but harmless, and far simpler than
+            // building a video-only drop path just for this.
+            // now - lastResyncAtMs is a plain cooldown
             // so this can't immediately retrigger itself while the just-
             // resynced decoder is still catching back up.
             //
@@ -691,7 +680,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // noisy enough already, quantized by chunk/frame size and
             // perturbed by resyncs/videoCatchUpActive, that differentiating it
             // would amplify exactly the wrong thing) -- it only ever compares
-            // this loop's own two most recently *applied* steps.
+            // the signs of this loop's own consecutive raw steps.
             //
             // Gated on pumpsCalmEnough (see its own comment for why this
             // uses the looser threshold, not pumpsQuiet), not just the
@@ -803,13 +792,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
             // Separate from both branches above and deliberately not gated
-            // by their 3s cooldown -- see videoCatchUpActive's own field
-            // comment for why this is safe to run continuously/eagerly:
-            // it only ever rushes video that's already arrived, never
-            // demands anything the decoder/source hasn't already provided.
-            // VIDEO_CATCH_UP_THRESHOLD_SEC is deliberately small (well
-            // under the 1.5s hard-resync trigger) since engaging this
-            // early/often has no real downside, unlike a resync.
+            // by their cooldowns: it only ever rushes video that has already
+            // arrived, never demands anything the source hasn't provided.
+            //
+            // It does interact with the slow corrector, though. A negative
+            // audioScheduleCorrectionUs deliberately delays video, and
+            // catch-up shortens exactly that delay, so the two can pull
+            // against each other -- the likely (not yet confirmed) cause of
+            // the ~1s oscillation in logcat54.txt.
             //
             // Hysteresis, not a plain threshold check -- see
             // VIDEO_CATCH_UP_RELEASE_SEC's own comment for why a single
@@ -882,7 +872,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             val keySuffix = if (debugMessagesEnabled && lastKeyDebugText.isNotEmpty()) "  $lastKeyDebugText" else ""
             val resyncSuffix = if (debugMessagesEnabled && now - lastResyncAtMs < 2000) "  $lastResyncKind" else ""
             // controlModeActive suppresses pacing/resync (see its own field
-            // comment and the two pacingEnabled checks that read it) for as
+            // comment and the activePacingEnabled checks next to it) for as
             // long as it's active, which otherwise looks indistinguishable
             // from ordinary paced playback on this line -- worth flagging
             // directly rather than only inferring it from behavior.
@@ -923,7 +913,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // called from onTap() and sendIr()). Checked by submitVideoFrame/
     // submitAudioFrame (session thread) alongside activePacingEnabled, so
     // a true value here bypasses MediaPacer's real-time scheduling
-    // entirely, same as the "Pace to real-time" setting being off, but
+    // entirely, same as "Controlling mode" set to Always, but
     // temporary and automatic rather than a standing user choice.
     @Volatile private var controlModeActive = false
     // Re-posted (not just scheduled once) on every
@@ -1193,10 +1183,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // codes, etc.) while the remote happens to be on-screen, since
         // without this, simply having the remote visible would let Android's
         // own focus-search jump an arrow key into a button instead of
-        // reaching onKeyDown at all. Only long-pressing OK (see
-        // onKeyLongPress) switches this to FOCUS_BEFORE_DESCENDANTS for a
-        // genuine D-pad-only remote (Android TV) that has no other way to
-        // reach most buttons.
+        // reaching onKeyDown at all. Only long-pressing OK or C, or the
+        // teletext key (see onLongPressShowRemote), switches this to
+        // FOCUS_BEFORE_DESCENDANTS for a genuine D-pad-only remote
+        // (Android TV) that has no other way to reach most buttons.
         (irGrid as ViewGroup).descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         // irGrid is now a HorizontalScrollView (the remote is wider than any
         // screen), so it must NOT get a blanket "always consume" touch
@@ -1295,16 +1285,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             finish()
         }
         setRemoteClickListener(customButton) { toggleCustomGrid() }
-        // irGridContent's own android:clickable="true" (see its layout
-        // comment) absorbs a tap landing on a gap between buttons as a
-        // plain, no-op click by default -- confirmed in practice as a
-        // second blind spot for double-tap-to-unzoom, same root cause as
-        // wireIrButtons()'s own: the first tap's showControls() reveals
-        // the remote, and a second tap landing on *empty* space within it
-        // (not on any Button) used to just get silently absorbed here
-        // instead of resetting zoom, since isLikelyDoubleTapOnFreshRemote()
-        // was previously only ever checked from an actual Button's click
-        // listener.
+        // irGridContent is clickable (see its layout comment), so it absorbs
+        // a tap landing on a gap between buttons. Nothing to do for such a
+        // tap by itself, but it can still be the second half of a double tap
+        // -- see isLikelyDoubleTapOnFreshRemote().
         setRemoteClickListener(irGridContent) {}
 
         // Every Button under irGrid carries its IR code(s) as android:tag
@@ -1314,8 +1298,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // remote button only needs a layout change, no matching Kotlin. Run
         // before buildCustomGrid() below, deliberately -- customGrid is
         // still empty at this point, so this walk never reaches its 81
-        // buttons at all; they set their own click listeners directly
-        // instead (see that function's own comment for why).
+        // buttons at all; they set plain click listeners directly instead
+        // (the grid is always collapsed when the remote appears, so they
+        // can't be hit by the second half of a double tap).
         wireIrButtons(irGrid)
         buildCustomGrid()
     }
@@ -1428,19 +1413,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     // Double-tap-to-unzoom's own blind spot: onTap()'s first tap shows the
-    // remote, which can land this second tap directly on something that
-    // wasn't there an instant ago -- a Button (wireIrButtons()'s own click
-    // listener) or just empty space within the remote's layout
-    // (irGridContent's own click listener, wired right alongside
-    // wireIrButtons(irGrid) in onCreate()). Either way Android dispatches
-    // the click to whichever of those it landed on directly, never
-    // reaching onRootTouch/isDoubleTap() at all, so the gesture read as
-    // "show remote, then press/absorb whatever happened to be underneath"
-    // instead of a double-tap. Checked from both rather than threading
-    // the raw touch coordinates isDoubleTap() itself wants through a
-    // plain View.OnClickListener (neither a Button's nor a plain View's
-    // click callback carries them) -- "the remote was just shown, and
-    // we're still zoomed" is already a strong enough signal on its own.
+    // remote, which can land the second tap directly on something that
+    // wasn't there an instant ago -- a button, or just empty space within the
+    // remote's layout (irGridContent). Either way Android dispatches the click
+    // to that view, never reaching onRootTouch/isDoubleTap() at all, so the
+    // gesture read as "show remote, then press/absorb whatever happened to be
+    // underneath" instead of a double tap. Checked from
+    // setRemoteClickListener() just below. A plain click callback carries no
+    // touch coordinates for isDoubleTap() to compare, but "the remote was just
+    // shown, and we're still zoomed" is already a strong enough signal.
     // Only while actually zoomed (nothing to reset otherwise) and only
     // within the same double-tap timeout isDoubleTap() itself uses, so an
     // ordinary, deliberate button press (or tap on a gap) well after the
@@ -1731,7 +1712,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val c = client ?: return
         // The one choke point every IR send (hardware key, on-screen
         // button, swipe-driven channel change) already goes through --
-        // see enterOrExtendControlMode()'s own field comment.
+        // see enterOrExtendControlMode()'s own comment.
         enterOrExtendControlMode()
         flashIrCommand(value)
         if (SlingboxType.isSlingerServer(AppSettings.load(this).slingboxType)) {
@@ -1793,30 +1774,29 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         uiHandler.postDelayed(r, 600)
     }
 
-    // Shown together on tap: the remote grid, and the top bar (resolution/
-    // decoder/A-V-offset text plus Settings/Aspect). statusView (bottom line)
-    // joins them here unconditionally -- while the remote is up, the debug
+    // Shown together on tap: the remote grid and the top bar (decoder name).
+    // statusView (bottom line) joins them -- while the remote is up, the debug
     // line is always visible regardless of the setting -- but on hide, it
     // follows the "Show debug messages" setting instead of disappearing
     // outright: on means it stays up permanently, off means it only shows
-    // with the rest of the controls. See applyDebugVisibility/hideControls.
-    // dpadFocus=true (only from long-pressing OK/C/Menu -- see
-    // onKeyLongPress) switches the remote into a genuinely D-pad-navigable
+    // with the rest of the controls. See syncStatusVisibility/hideControls.
+    // dpadFocus=true (only from onLongPressShowRemote(), i.e. a long press on
+    // OK or C, or the teletext key) switches the remote into a D-pad-navigable
     // mode: the buttons become reachable by focus-search, with Aspect
     // starting focused -- deliberately not OK, since a long-press's own
     // key-up is occasionally delivered as an extra click on whatever
     // currently has focus, which would otherwise fire a spurious OK IR
     // send every time (confirmed in practice); Aspect's own click handler
     // just re-cycles the aspect ratio locally, harmless if it fires
-    // spuriously the same way. Everywhere else that shows the remote (tap,
-    // zoom key, etc. -- not navigably) leaves this false,
+    // spuriously the same way. A plain tap or a short press of C (onTap())
+    // leaves this false,
     // which keeps a stock device's physical/HW keyboard working exactly as
     // before while the remote happens to be visible, since
     // FOCUS_BLOCK_DESCENDANTS (set in onCreate, restored on hide below)
     // means the remote's buttons simply aren't focus-search candidates at
     // all in that case -- arrow keys/letters still reach onKeyDown.
     private fun showControls(dpadFocus: Boolean = false) {
-        // See wireIrButtons()'s own double-tap-to-unzoom check.
+        // See isLikelyDoubleTapOnFreshRemote().
         remoteShownAtMs = System.currentTimeMillis()
         irGrid.visibility = android.view.View.VISIBLE
         // See customGrid's own layout comment -- always starts collapsed
@@ -1898,7 +1878,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // cutout/navigation bar are -- without this, debugOverlay (pinned to the
     // very top) and statusView (pinned to the very bottom) end up physically
     // obscured by those areas instead of just "fullscreen," which looked like
-    // the Settings/Aspect buttons had vanished. Pads them by the live inset
+    // the Settings/Aspect buttons (then in that top bar) had vanished. Pads
+    // them by the live inset
     // instead of a fixed guess, so it stays correct whether fullscreen is on
     // or off and across different cutout shapes.
     private fun applyInsetsPadding() {
@@ -2071,19 +2052,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private fun status(s: String) {
         android.util.Log.d("SlingboxPlayer", "[status] $s")
         lastStatusMessage = s
-        // debugTick (500ms tick) appends the live resolution/backlog/rate
-        // suffix on top of whatever's set here, so it immediately
-        // overwrites a plain status()-only update anyway when controls are
-        // visible -- setting the plain message first avoids a blank/stale
-        // flash between this call and the next tick.
+        // debugTick (500ms tick) replaces this with the same message plus the
+        // live resolution/backlog/rate suffix -- setting the plain message
+        // first avoids a stale line between this call and the next tick.
         runOnUiThread { statusView.text = s }
     }
 
     // statusView keeps receiving every status() update either way (so it's
-    // never stale once re-enabled). Visibility is "setting on OR remote
-    // showing": with the setting on, the bottom line stays up permanently;
-    // with it off, it only shows while the rest of the controls (remote, top
-    // bar) are up, same as them.
+    // never stale once re-enabled). See syncStatusVisibility() for when it's
+    // actually shown.
     private fun applyDebugVisibility() {
         val fresh = AppSettings.load(this)
         debugMessagesEnabled = fresh.debugMessagesEnabled
@@ -2414,9 +2391,9 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     }
 
     // ---- tap handling: resync + show/hide controls ----
-    // The video plays distraction-free by default (only the bottom status
-    // line stays visible); a tap brings the remote grid and the top bar
-    // (resolution/decoder/A-V-offset text, Settings, Aspect) forward together.
+    // The video plays distraction-free by default; a tap brings the remote
+    // grid, the top bar (decoder name) and the bottom status line forward
+    // together.
 
     private fun onTap() {
         enterOrExtendControlMode()
@@ -3124,10 +3101,11 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // require a real key frame before ever calling submitVideoFrame at
         // all (see handleCompleteVideoFrame's own videoCodecReady gate and
         // dropToLatestKeyFrameIfBuffered()), so there's nothing to guard
-        // there. Set false only by resumeVideoForSettings()'s FAST path,
-        // which deliberately feeds whatever arrives next -- delta frame or
-        // key frame alike -- with no reference of its own yet (see its own
-        // comment). Confirmed in practice (logcat50/51/52.txt) as more than
+        // there. Set false only by resumeVideoForSettings()'s FAST path, and
+        // only when it has no cached key frame to feed first: it then feeds
+        // whatever arrives next -- delta frame or key frame alike -- with no
+        // reference of its own yet (see its own comment). Confirmed in
+        // practice (logcat50/51/52.txt) as more than
         // just "visibly corrupted for a few frames" on at least one real
         // device: a delta frame decoded with no reference there produces NO
         // output callback AT ALL, not a corrupted one, for as long as it
@@ -3252,9 +3230,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         var noVideoShown = false
 
         // Two reasons pacing can be bypassed, frames going straight to the
-        // codec as soon as they're reassembled: the "Pace to real-time"
-        // Settings toggle being off (a standing diagnostic escape hatch),
-        // or controlModeActive (a temporary, automatic one -- see its own
+        // codec as soon as they're reassembled: "Controlling mode" set to
+        // Always, or controlModeActive (a temporary, automatic one -- see its own
         // field comment). Takes controlModeActiveAtStart as a parameter,
         // not read from packetControlModeActive/controlModeActive directly
         // -- see videoFrameControlModeActive's own field comment for why a
@@ -3785,10 +3762,12 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // those too, permanently desyncing every future pop.
             // dropOldest() removes precisely the pacer-discarded ones (the
             // oldest entries) and leaves the kept ones' entries in place.
-            // dropNewest() then separately removes whatever was ALSO just
-            // cleared from the pumps above -- those are the newest entries
-            // (see PtsMatcher.dropNewest()'s own comment), a distinct set
-            // from what the pacer dropped, so both are needed together.
+            // dropNewest() then separately accounts for whatever was ALSO
+            // just cleared from the pumps above. Strictly, those entries sit
+            // *between* the ones in the decoder and the ones the pacer held,
+            // not at the newest end, so the frames already in flight can get
+            // slightly wrong timestamps here. The total count stays right,
+            // so every frame submitted later is paired correctly again.
             videoPtsMatcher.dropOldest(pacer.lastDroppedVideoCount)
             audioPtsMatcher.dropOldest(pacer.lastDroppedAudioCount)
             videoPtsMatcher.dropNewest(videoPumpCleared)
@@ -3951,15 +3930,13 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // Re-arms video after a pauseVideoForSettings(), on this same
         // thread, one of two ways depending on mode:
         // - FAST: Settings closed without changing anything stream-
-        //   affecting -- reuses the cached SPS/PPS to restart the decoder
-        //   immediately and feed it whatever arrives next, key or delta
-        //   frame alike. A delta frame decoded with no reference picture
-        //   available produces visibly corrupted output for a few frames,
-        //   not a crash or a wedge (this app already confirmed the real
-        //   failure mode -- no SPS/PPS at all -- is far worse and
-        //   permanent, which is specifically why that's not what's
-        //   happening here); it clears up on its own at the next real key
-        //   frame, same as any ordinary lost-reference glitch.
+        //   affecting. With "Fast video relaunch" on, reuses the cached
+        //   SPS/PPS and last key frame to restart the decoder immediately,
+        //   then feeds it whatever arrives next, key or delta frame alike.
+        //   The frames between the cached key frame and the present are
+        //   missing, so the picture can be corrupted until the next real key
+        //   frame. With the setting off, or nothing cached, falls back to the
+        //   same wait for a real key frame as PARAMS_CHANGED.
         // - PARAMS_CHANGED: Settings was saved with a different stream
         //   parameter -- sends a fresh SET_VIDEO_PARAMETERS over the
         //   still-alive control connection first (no relogin needed, see
@@ -4124,20 +4101,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                     val sps = cachedSps
                     val pps = cachedPps
                     val fresh = AppSettings.load(this)
-                    // "Fast video relaunch" (Settings, off by default): the
-                    // instant-restart-with-cached-SPS/PPS path below feeds
-                    // the recreated decoder whatever arrives next, delta
-                    // frame or key frame alike, with no reference picture
-                    // of its own yet -- expected to just look corrupted
-                    // for a few frames until the next real key frame. Off
-                    // means always falling through to the cold-start wait
-                    // instead, same as if nothing were cached at all, at
-                    // the cost of a few extra seconds of black screen.
-                    // Confirmed in practice as worth making optional: at
-                    // least one real device's hardware decoder can get
-                    // stuck this way instead of self-correcting as
-                    // expected, leaving video frozen for the rest of the
-                    // session (see AppSettings.Snapshot's own comment).
+                    // "Fast video relaunch" (Settings, off by default): restart
+                    // the decoder at once with the cached SPS/PPS and last key
+                    // frame, then feed it whatever arrives next. Off means
+                    // always falling through to the cold-start wait instead,
+                    // same as if nothing were cached at all, at the cost of a
+                    // few extra seconds of black screen. Optional because at
+                    // least one real device's hardware decoder got stuck this
+                    // way, leaving video frozen for the rest of the session;
+                    // that was seen before the cached key frame was fed first
+                    // (see AppSettings.Snapshot's own comment).
                     if (sps != null && pps != null && fresh.fastVideoRelaunchEnabled) {
                         setupVideoCodec(vWidth, vHeight, fresh.videoDecoder, fresh.lowLatencyHint, "resumeVideoForSettings(FAST)")
                         videoCodec!!.start()
@@ -4410,7 +4383,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // box's own pktt clock apparently resets to a new baseline
             // across exactly this kind of restart (same reasoning as
             // restartAudioCodec()'s own identical audioAccum.reset() +
-            // rebaseOffset() pairing elsewhere in this file) -- a leftover
+            // pacer.reset() pairing elsewhere in this file) -- a leftover
             // pre-restart fragment's stale timestamp winning that race
             // anchors the *entire rest of the session* against the *old*
             // clock baseline, every later (correctly, newly-clocked) item
@@ -4634,10 +4607,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 bytesReceivedTotal += start.packetSize
                 if (!more) {
                     status("Stream ended")
-                    // An ordinary audio-only -> video format-restart signal
-                    // no longer reaches here at all -- readAndDemuxPacket
-                    // now tolerates those internally and keeps returning
-                    // true, so this session just keeps going. Only worth
+                    // An ordinary format-restart signal normally doesn't
+                    // reach here -- readAndDemuxPacket realigns on the same
+                    // connection and keeps returning true. It only ends up
+                    // here if that realignment failed. Only worth
                     // retrying if we weren't already asked to stop -- e.g.
                     // a genuine connection failure, not the activity being
                     // backgrounded.
@@ -4662,7 +4635,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // version of this app -- but none of this app's own known,
         // explicitly-logged restart paths (Settings resume, format-restart,
         // audio-stuck watchdog) had fired, so there was no way to tell which
-        // of the three call sites below (or the low-latency-retry's own
+        // of the call sites (or the low-latency retry's own
         // recursive call) was actually responsible. Logging the caller right
         // at entry settles that the next time this recurs -- gated behind
         // "Detailed logcat logs" now that it's answered for the cases seen
@@ -5084,7 +5057,8 @@ private enum class VideoResumeMode {
     NONE,
     // Settings closed without changing anything stream-affecting --
     // restart the decoder (a new hardware instance) immediately with the
-    // cached SPS/PPS and feed it whatever arrives next. Recreating the
+    // cached SPS/PPS and last key frame, then feed it whatever arrives next
+    // (only if "Fast video relaunch" is on). Recreating the
     // decoder here is fine -- confirmed by PARAMS_CHANGED below already
     // doing exactly that uneventfully -- as long as the *previous*
     // instance was already stopped and released before Settings ever
@@ -5489,44 +5463,28 @@ private class MediaPacer(
         // wait the whole time. Short enough to make that invisible in
         // practice, long enough not to turn this into a busy-loop.
         private const val DISPATCH_SLICE_MS = 50L
-        // videoCatchUpActive's own field comment described "dispatch as
-        // fast as it's arrived" as unconditionally safe, since it never
-        // asks for anything not already sitting in this queue -- true for
-        // the decoder/network, but confirmed in practice (logcat54.txt) as
-        // not true for the *measurement*: dispatching an entire backlog in
-        // one burst (sub-millisecond spacing between items, decode/render
-        // happening about as fast as the dispatch loop can call
-        // onVideoSubmit) can finish well inside a single debugTick
-        // interval, snapping lastRenderedVideoPtsMs from "behind" to
-        // "ahead" in one jump rather than closing the gap gradually --
-        // which flips avOffsetSec's own sign hard enough to drop
-        // videoCatchUpActive again immediately, and the backlog (whatever
-        // was producing it -- bursty arrival, not decode throughput;
-        // logcat54.txt's own vPending stayed at 0 throughout) rebuilds and
-        // retriggers it a second or so later. A steady ~1s limit cycle,
-        // not noise -- confirmed by the tick log alternating sign on
-        // nearly every single tick for 20+ seconds straight.
+        // Upper bound on how much a catching-up video item's own wait gets
+        // shortened (divided by up to this). The wait used to be skipped
+        // outright; in logcat54.txt that produced a steady ~1s limit cycle, with
+        // avOffsetSec flipping sign on nearly every tick for 20+ seconds:
+        // catch-up jumped video from "behind" to "ahead", dropped out, and
+        // re-engaged.
         //
-        // VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER caps how much faster than
-        // real-time a video item's own wait gets shortened to while
-        // catching up, instead of skipping the wait outright -- draining
-        // at a bounded multiple takes the backlog's own real duration
-        // divided by (multiplier - 1) to clear, spanning several ticks
-        // for a backlog sized like logcat54.txt's own (several hundred ms
-        // to a couple of seconds, going by its backlogKB readings), so
-        // avOffsetSec gets to evolve smoothly across those ticks instead
-        // of snapping through zero in one.
+        // Note what this does and doesn't do: only the wait still remaining when
+        // the item reaches the head of the queue is shortened, so in practice
+        // each frame goes out a few to a few tens of ms early. It is not a 2x
+        // drain of the backlog, and is a much weaker catch-up than before.
+        //
+        // The cause of that cycle isn't confirmed. The likely one is catch-up
+        // working against the slow corrector: corr sat around -460ms there, i.e.
+        // video was being delayed on purpose, and skipping the wait undid
+        // exactly that delay.
         private const val VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER = 2.0
-        // How much further over PlayerActivity's own
-        // VIDEO_CATCH_UP_THRESHOLD_SEC videoCatchUpOffsetSec needs to read
-        // before the speed multiplier above ramps all the way up to its
-        // own cap -- a flat multiplier applied the instant catch-up
-        // engages would re-introduce a milder version of the same
-        // problem (a small, just-over-threshold backlog still getting
-        // yanked at the full 2x rate it doesn't need), so this scales
-        // linearly from 1x (no speedup at all, right at the threshold)
-        // up to the cap as the measured offset grows -- a plain per-call
-        // calculation from the current offset, not anything accumulated
+        // The measured offset at which the speed multiplier above reaches its
+        // cap: it scales linearly with videoCatchUpOffsetSec, from 1x at zero
+        // offset (so slightly above 1x at the engage threshold), rather than
+        // applying the full 2x to a small, just-over-threshold offset. A plain
+        // per-call calculation from the current offset, not anything accumulated
         // across calls, since (unlike audioScheduleCorrectionUs) there's
         // no direction here to overshoot and reverse away from.
         private const val VIDEO_CATCH_UP_SPEED_RAMP_SEC = 1.0
@@ -5731,18 +5689,10 @@ private class MediaPacer(
     // audioScheduleCorrectionUs's own comment for the sign convention),
     // not a one-shot trigger like fastDrain above and deliberately with no
     // matching self-clear: while true, every *video* item -- never audio,
-    // see the dispatch loop below -- gets its own normal wait shortened by
-    // a bounded, offset-proportional factor (see
-    // VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own comment), rather than
-    // skipping the wait outright regardless of its scheduled ptsUs the way
-    // this used to. Confirmed in practice (logcat54.txt) as a real
-    // problem with the old, unconditional-skip version: dumping an entire
-    // backlog in one burst could finish well inside a single debugTick
-    // interval, overshooting avOffsetSec's own measurement hard enough in
-    // the other direction to drop this flag again immediately -- a steady
-    // ~1s limit cycle for as long as whatever was producing the backlog
-    // (bursty arrival, going by that capture's own vPending staying at 0
-    // throughout -- not a decode-throughput shortfall) kept recurring.
+    // see the dispatch loop below -- gets its own remaining wait shortened
+    // by a bounded, offset-proportional factor. See
+    // VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own comment for why it's no
+    // longer skipped outright, and for what isn't known yet.
     //
     // Safe in a way advancing video's own schedule (see
     // audioScheduleCorrectionUs's own comment) wasn't: this only ever
@@ -5750,12 +5700,7 @@ private class MediaPacer(
     // arrived and already decided safe to send -- it never asks for data
     // that hasn't arrived yet, and never demands the decoder exceed its
     // own sustainable throughput beyond whatever backlog already exists.
-    // Once that existing backlog is drained, new items get dispatched the
-    // moment they're submitted (still never waiting on anything that
-    // hasn't arrived), which is exactly "submit video frames as quickly as
-    // possible" for as long as avOffsetSec says video is still behind --
-    // not an unbounded demand, since it can never dispatch faster than
-    // real content actually arrives either way.
+    // It can never dispatch faster than real content actually arrives.
     @Volatile var videoCatchUpActive = false
     // The raw avOffsetSec reading that set videoCatchUpActive above, on
     // the same tick -- see VIDEO_CATCH_UP_SPEED_RAMP_SEC's own comment for
@@ -5883,18 +5828,10 @@ private class MediaPacer(
                 val skipWait = fastDrain
                 if (!skipWait) {
                     val rawWaitUs = item.ptsUs - nowUs()
-                    // See VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own
-                    // comment -- shortens (never zeroes) a catching-up
-                    // video item's own wait by a bounded, offset-
-                    // proportional factor instead of skipping it outright,
-                    // so a real backlog closes gradually across several
-                    // ticks rather than being dumped into the decoder all
-                    // at once. Recomputed fresh every loop iteration (not
-                    // cached once per catch-up episode), so it keeps
-                    // tracking videoCatchUpOffsetSec as that updates on
-                    // each debugTick, easing off smoothly as the real
-                    // offset shrinks rather than holding the same speed
-                    // until the episode ends outright.
+                    // See VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER's own comment --
+                    // shortens (never zeroes) a catching-up video item's own
+                    // remaining wait. Recomputed every loop iteration, so it
+                    // follows videoCatchUpOffsetSec as debugTick updates it.
                     val waitUs = if (videoCatchingUp && rawWaitUs > 0) {
                         val speed = (1.0 + videoCatchUpOffsetSec / VIDEO_CATCH_UP_SPEED_RAMP_SEC *
                             (VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER - 1.0)).coerceIn(1.0, VIDEO_CATCH_UP_MAX_SPEED_MULTIPLIER)
@@ -6365,15 +6302,15 @@ private class MediaPacer(
     }
 
     /**
-     * Drops whatever's queued and resets pacing state. Not used by
-     * doResync() itself (that still prefers fastDrainBuffer() +
-     * rebaseOffset()/rebaseOffsetOnceDrained() for the reasons in their own
-     * comments -- dropping outright is visibly more disruptive than
-     * draining for an ordinary tap/offset resync), but now called from
-     * PlayerActivity's own pauseVideoForSettings() and
-     * restartVideoForFormatChange(): confirmed in practice (the "late
+     * Drops whatever's queued and resets pacing state. doResync() uses it
+     * only when pacing is off (otherwise it prefers draining, see
+     * fastDrainBuffer(): dropping outright is visibly more disruptive for
+     * an ordinary tap/offset resync). Also called from
+     * restartAudioCodec(), resumeVideoForSettings() (when pacing gets turned
+     * off), pauseVideoForSettings() and restartVideoForFormatChange():
+     * confirmed in practice (the "late
      * dispatch: ... item 6xxxxms overdue" log lines) as the fix for a real
-     * bug in both -- neither ever cleared this queue on its own, so a video
+     * bug in the last two -- neither ever cleared this queue on its own, so a video
      * key frame queued *before* a resolution change (box-side restart or a
      * Settings round-trip) could sit here for a minute or more, then get
      * "jumped to" by a since-unrelated doResync() call and fed straight
@@ -6403,8 +6340,8 @@ private class MediaPacer(
         // to do unconditionally here, unlike rebaseOffset()/the dispatch
         // thread's own deferred rebase (see lastSubmittedAudioPtsUs's own
         // field comment for why those don't do this): every caller of
-        // reset() (restartVideoForFormatChange(), pauseVideoForSettings(),
-        // restartAudioCodec()) runs on the demux thread, the same single
+        // reset() is part of runSession() and runs on the demux thread, the
+        // same single
         // thread submit() does, so there's no concurrent writer this could
         // race.
         lastSubmittedAudioPtsUs = Long.MIN_VALUE
@@ -6480,7 +6417,7 @@ private class MediaPacer(
         // version did, which introduced a real race confirmed in practice
         // (logcat20.txt): this function is called from the UI thread (the
         // one-shot early-session timer) as well as the demux thread
-        // (restartAudioCodec()), so resetting the floor here can race a
+        // (resumeVideoForSettings()), so resetting the floor here can race a
         // concurrent submit() call on the demux thread. If submit() reads
         // the still-live floor, clamps its item above it, and updates the
         // floor to that clamped value -- then this function's own reset
@@ -6638,23 +6575,6 @@ private class MediaPacer(
         fastDrain = true
     }
 
-    /**
-     * On resync: if a video key frame is already sitting in the backlog
-     * (common when pacing has let the network run ahead of real-time
-     * playback), jump straight to it and keep playing from there, dropping
-     * everything queued before it -- audio and video alike, since they
-     * share this one queue, so a jump can never leave the two out of step
-     * with each other. Returns true if it found and kept one -- the caller
-     * should treat that as an already-complete resync.
-     *
-     * If there's no key frame to jump to, this is a true no-op: the queue is
-     * left exactly as it was (drained-then-restored, not discarded), nothing
-     * else changes, and the caller should not fall back to dropping anything
-     * or waiting for a fresh key frame from the network -- a tap with nothing
-     * to jump to should not disrupt ongoing playback at all. Always false
-     * (and a no-op) when pacing is off, since items go straight to their
-     * decoders in that mode and never accumulate here to begin with.
-     */
     // Raises the submit()-time floor (see lastSubmittedAudioPtsUs/
     // lastSubmittedVideoPtsUs's own comment) to at least this item's own
     // pts, without touching the item -- for an item re-entering the queue
@@ -6677,6 +6597,23 @@ private class MediaPacer(
         }
     }
 
+    /**
+     * On resync: if a video key frame is already sitting in the backlog
+     * (common when pacing has let the network run ahead of real-time
+     * playback), jump straight to it and keep playing from there, dropping
+     * everything queued before it -- audio and video alike, since they
+     * share this one queue, so a jump can never leave the two out of step
+     * with each other. Returns true if it found and kept one -- the caller
+     * should treat that as an already-complete resync.
+     *
+     * If there's no key frame to jump to, this is a true no-op: the queue is
+     * left exactly as it was (drained-then-restored, not discarded), nothing
+     * else changes, and the caller should not fall back to dropping anything
+     * or waiting for a fresh key frame from the network -- a tap with nothing
+     * to jump to should not disrupt ongoing playback at all. Always false
+     * (and a no-op) when pacing is off, since items go straight to their
+     * decoders in that mode and never accumulate here to begin with.
+     */
     fun dropToLatestKeyFrameIfBuffered(): Boolean {
         // poll() always returns the smallest ptsUs first (see queue's own
         // comment), so drained comes out in ascending pts order regardless

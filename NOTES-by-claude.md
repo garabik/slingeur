@@ -36,11 +36,11 @@ video, selectable per saved Slingbox:
   A PM5544-style test card placeholder shows whenever there's genuinely no
   video (connecting, reconnecting, or a confirmed audio-only signal from the
   box) instead of a plain black screen.
-- **Settings** (gear button on the remote, or `Tab`/`Menu`): resolution/
+- **Settings** (button on the remote, or `Tab`/`w`/long-press `Menu`): resolution/
   bitrate/frame-rate/etc. for the *currently active* box (a quick-access
   editor, not a separate global setting — writes straight back into that
   box's own saved fields), plus genuinely shared player preferences (aspect
-  ratio, decoder choice, pacing, low-latency hint, fullscreen, clock,
+  ratio, decoder choice, controlling mode, buffer size, low-latency hint, fullscreen, clock,
   show-debug-messages). Back cancels without saving.
 - **Keyboard**: see `README.md` for the full binding table. Physical/
   Bluetooth keyboards (including ones with no Shift key that use Caps Lock
@@ -50,28 +50,28 @@ video, selectable per saved Slingbox:
 
 ## Backlog / pacing
 
-Applies only with the "Pace video to real-time" setting on (the default).
-In that mode, reassembled video frames go through `VideoPacer`
-(`PlayerActivity.kt`) instead of straight to the codec: each frame paces
-itself against the *live audio clock* (not a free-running wall clock)
-rather than a fixed schedule, so decode/output latency and device drift are
-naturally absorbed. If a backlog builds up (e.g. after a network stall), it
-temporarily speeds up until drained, then returns to normal.
+Applies unless "Controlling mode" is set to Always. Reassembled audio and
+video frames both go through one shared queue, `MediaPacer`
+(`PlayerActivity.kt`), instead of straight to the codecs. Each item is
+dispatched according to the box's own timestamp, translated once into the
+device's monotonic clock plus a deliberate cushion ("Buffer size"), so the
+cushion delays both streams equally. On top of that:
 
-With that setting off, `submitVideoFrame` bypasses `VideoPacer` entirely and
-feeds `videoPump` directly as soon as a frame is reassembled — a diagnostic
-escape hatch for isolating decode issues from the pacer's own scheduling.
-None of the backlog/catch-up logic above applies in that mode, and the
-bottom status line's backlog figure reads ~0 always, since nothing ever
-queues in `VideoPacer`.
+- a slow corrector, driven by the measured A/V offset, delays whichever stream
+  is ahead (up to 1.5 s);
+- a resync recovers from a backlog or a large offset: it jumps to the latest
+  buffered key frame if there is one, otherwise it drains the queue without
+  dropping anything;
+- control mode bypasses the queue for 5 seconds after a tap, swipe or keypress
+  ("On interaction", the default); afterwards the cushion is ramped back in,
+  with audio slightly slowed down meanwhile. "Never" disables this.
+
+With "Always", `submitVideoFrame`/`submitAudioFrame` feed the codecs directly
+all the time, none of the above applies, and the backlog figure stays at ~0.
 
 The bottom status line shows the real backlog size in KB (summed actual
 bytes of queued frames, not just a frame count) and the live incoming data
 rate in kb/s, resampled once per second for stability.
-
-Tapping the video forces an immediate resync (jumps to the latest buffered
-key frame if one's available, otherwise a no-op) in addition to toggling the
-remote/overlay.
 
 ## What a real capture told us (ground truth, not guesses)
 
@@ -87,12 +87,12 @@ A capture taken against a real ProHD box and inspected with `ffprobe`/
   genuine Annex-B (`00 00 00 01` start codes already between NAL units,
   SPS/PPS included) — confirmed by extracting the raw elementary stream and
   checking byte-for-byte, not inferred.
-- **The audio WAVEFORMATEX's own "extra data" bytes are not a usable
-  `AudioSpecificConfig`.** Feeding them to a standard AAC decoder produces
-  "audio object type 0" (invalid). The WAVEFORMATEX's plain `nChannels`/
-  `nSamplesPerSec` fields *are* correct, though, so a standard AAC-LC
-  `AudioSpecificConfig` is synthesized from those instead
-  (`AacConfig.buildAacLcAsc` in `AsfHeader.kt`).
+- **The `AudioSpecificConfig` is synthesized** (`AacConfig.buildAacLcAsc` in
+  `AsfHeader.kt`) from the WAVEFORMATEX's plain `nChannels`/`nSamplesPerSec`
+  fields rather than read from its "extra data". Feeding all the extra data to
+  a decoder failed ("audio object type 0"); on a ProHD only its first 2 bytes
+  are the actual config (the rest is zero padding), and a Slingbox 500 sends
+  none at all.
 - **A genuine decrypt carry-over bug was the confirmed root cause of an
   early "I-frame has garbled horizontal bands, P-frames gradually paper over
   it" corruption bug** (confirmed via logcat, `SlingboxClient.kt`'s
@@ -141,15 +141,15 @@ A capture taken against a real ProHD box and inspected with `ffprobe`/
   input handling; the test-card no-video placeholder; the reconnect-with-
   backoff loop (cleans up + notifies the user if a reconnect attempt
   ultimately gives up rather than silently dying). The box's own "stream
-  restarted" signal on an audio-only → video transition is now tolerated
-  in place by `SlingboxClient.readAndDemuxPacket` itself (up to a bounded
-  number of consecutive occurrences) rather than triggering this reconnect
-  loop at all.
+  restarted" signal (e.g. on a resolution change) is handled by
+  `SlingboxClient.readAndDemuxPacket`, which searches for the next ASF header
+  on the same connection and realigns there; only if none turns up does this
+  reconnect loop run.
 - `AppSettings.kt` — SharedPreferences-backed settings. Multiple
   `SlingboxProfile`s (host/port/password/video source/box type/resolution/
   bitrate/frame-rate/smoothness/keyframe-interval/audio-bitrate each) stored
   as a JSON array, one marked active; everything else (aspect ratio, decoder
-  choice, pacing, fullscreen, clock, debug messages) is a single shared
+  choice, controlling mode, fullscreen, clock, debug messages) is a single shared
   `Snapshot`. An existing single-box install's legacy flat keys get migrated
   into one box automatically the first time this runs.
 - `MainActivity.kt` — box picker + Play.

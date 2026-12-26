@@ -38,11 +38,11 @@
         android:visibility="gone"
         android:text="" />
 
-    <!-- Shown only for an audio-only signal from the box (video decoding
-         never started, but audio is flowing), not while connecting or
-         reconnecting, which show just the plain black background plus the
-         debug status text instead. See the audio-only branch in runSession,
-         and initVideoCodecFromFirstFrame (which hides it again). -->
+    <!-- Shown when audio is flowing but there is no video (it never started,
+         or stopped partway through), not while connecting or reconnecting,
+         which show just the plain black background plus the debug status
+         text instead. See the audio branch of the demux callback in
+         runSession; hidden again once a video frame is rendered. -->
     <ImageView
         android:id="@+id/noVideoImage"
         android:layout_width="match_parent"
@@ -110,7 +110,7 @@
 
     <!-- Pinned to the very top, above where the remote (vertically centered,
          see irGrid below) can ever reach now that it's been shrunk; just
-         the resolution/decoder/A-V-offset text. Aspect and Settings used to
+         the decoder name. Aspect and Settings used to
          live here too, but at the same vertical position as the remote they
          were unreachable behind it; both moved into the remote itself
          (irGridContent's "app controls" block) instead. -->
@@ -163,9 +163,9 @@
             android:clickable="true"
             android:focusable="true">
 
-            <!-- Block: app controls (Settings/Aspect), stacked vertically at
+            <!-- Block: app controls (Settings/Aspect/Relogin/Quit), stacked at
                  the very left so they're always reachable without panning,
-                 and so they no longer sit behind the top debug bar. These two
+                 and so they no longer sit behind the top debug bar. These
                  are NOT IR buttons, deliberately left without an
                  android:tag, so wireIrButtons() skips them and their own
                  explicit click listeners (set in PlayerActivity) keep

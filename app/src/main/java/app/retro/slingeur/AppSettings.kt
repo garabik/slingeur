@@ -122,11 +122,11 @@ data class SlingboxProfile(
     val password: String,
     val videoSource: Int?,
     val slingboxType: String,
-    // These five, plus videoSource above, all go into the same
-    // SET_VIDEO_PARAMETERS request as part of session setup -- genuinely
-    // box-specific (e.g. a box on a slower link wanting a lower bitrate),
-    // not a player/display preference like the fields that stayed in
-    // Snapshot (aspect ratio, decoder choice, pacing, etc).
+    // These six all go into the same SET_VIDEO_PARAMETERS request as part
+    // of session setup (videoSource above is its own, separate request) --
+    // genuinely box-specific (e.g. a box on a slower link wanting a lower
+    // bitrate), not a player/display preference like the fields that stayed
+    // in Snapshot (aspect ratio, decoder choice, pacing, etc).
     val resolution: Int,
     val frameRate: Int,
     val videoBandwidth: Int,
@@ -142,14 +142,14 @@ data class SlingboxProfile(
 
 /**
  * Single persisted source of truth for connection/stream parameters and player
- * preferences, backed by SharedPreferences. Defaults match config.ini.
+ * preferences, backed by SharedPreferences.
  *
- * MainActivity's capture form writes here when "Play live" is tapped (so the
- * values it was using become what PlayerActivity/SettingsActivity see), and
- * SettingsActivity (reachable from the live player's overlay) reads/writes here
- * directly. PlayerActivity always reads from here rather than from Intent
- * extras, so changing settings and returning to the player naturally picks up
- * the new values on the next connect.
+ * Connection and stream parameters live in the saved box list, edited in
+ * SlingboxListActivity ("Manage Slingboxes") and, for the active box's stream
+ * parameters, in SettingsActivity; everything else is shared by all boxes and
+ * edited in SettingsActivity. PlayerActivity always reads from here rather
+ * than from Intent extras, so a change is picked up on the next connect, and
+ * several of them on return from Settings.
  */
 object AppSettings {
     // Three-way replacement for the old plain on/off "Pace video to real
@@ -225,8 +225,8 @@ object AppSettings {
         // or bypasses pacing, so normal paced playback just continues
         // undisturbed through it.
         val controllingMode: String,
-        // Deliberate playback-cushion depth, in frames, used only while
-        // pacingEnabled -- see VideoPacer's own field comment.
+        // Deliberate playback-cushion depth, in frames. No effect when
+        // controllingMode is ALWAYS -- see MediaPacer's cushionUs.
         val bufferFrames: Int,
         val lowLatencyHint: Boolean,
         val fullscreenEnabled: Boolean,
@@ -240,20 +240,15 @@ object AppSettings {
         val keepScreenOnEnabled: Boolean,
         // Settings' own "nothing changed" resume path (see
         // PlayerActivity.resumeVideoForSettings, VideoResumeMode.FAST):
-        // restarts the decoder instantly using the cached SPS/PPS, with no
-        // requirement that the first frame fed to it afterward be a real
-        // key frame -- a delta frame decoded with no reference picture
-        // available is expected to just look corrupted for a few frames
-        // until the next real key frame arrives. Off by default: confirmed
-        // in practice that at least one real device's hardware decoder can
-        // get stuck this way instead of self-correcting at the next key
-        // frame as expected, leaving video frozen (growing A/V offset, no
-        // picture) for the rest of that session -- recoverable only by
-        // restarting the app, not a crash or a wedge of the decoder
-        // itself. Off means Settings' resume always waits for a genuine
-        // key frame instead (the same path used when nothing was cached
-        // yet), at the cost of a few extra seconds of black screen after
-        // closing Settings.
+        // restarts the decoder instantly using the cached SPS/PPS and last
+        // key frame, without waiting for a real one. Some corruption is
+        // expected until the next real key frame, since the frames in
+        // between are missing. Off by default: before the cached key frame
+        // was fed first, at least one real device's hardware decoder got
+        // stuck this way, leaving video frozen for the rest of that
+        // session. Off means Settings' resume always waits for a genuine
+        // key frame instead, at the cost of a few extra seconds of black
+        // screen after closing Settings.
         val fastVideoRelaunchEnabled: Boolean,
         // "Detailed logcat logs" -- see PlayerActivity.detailedLogsEnabled's
         // own field comment for exactly what this gates. Off by default:

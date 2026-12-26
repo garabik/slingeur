@@ -75,11 +75,13 @@ platform SDK, nothing extra to fetch. Built APK ends up at
    - Drag the right edge of the screen for volume, the left edge for
      brightness.
    - Swipe (up/down or right/left) to change channel up/down.
-   - Pinch to zoom (up to 4×); drag to pan while zoomed.
+   - Pinch to zoom (up to 4×); drag to pan while zoomed, double tap to
+     return to normal size.
+   - *Custom* on the remote opens a grid with all the raw IR codes (1 to 81).
 4. **Settings** (gear icon on the remote, or `Tab`/`w`/long-press `Menu` on a keyboard):
    resolution/bitrate/etc. for the current box, plus shared player
-   preferences (aspect ratio, decoder, pacing, fullscreen, clock, debug
-   line). Back cancels without saving.
+   preferences (aspect ratio, decoder, controlling mode, buffer size,
+   fullscreen, clock, debug line). Back cancels without saving.
 5. **Manage Slingboxes**: add/remove boxes, edit connection details and
    per-box stream parameters.
 
@@ -130,9 +132,10 @@ Unmapped keys (volume, back, etc.) pass through to normal Android handling.
 Held keys don't flood the box with repeated IR sends, except panning, which
 repeats smoothly.
 
-Pressing a key or swiping screen switches to a "Controlling" mode (disables
-"Pace video to real time" below, drains the buffer) to have the lowest possible
-latency. This mode reverts to normal after 5 seconds of inactivity.
+Pressing a key, tapping or swiping the screen switches to a "Controlling" mode
+(frames are played as soon as they arrive, the buffer is drained) to have the
+lowest possible latency. This mode reverts to normal after 5 seconds of
+inactivity. See *Controlling mode* below to change this.
 
 Keyboard mapping is hardwired in `app/src/main/java/app/retro/slingeur/PlayerActivity.kt`
 
@@ -145,7 +148,7 @@ Some of the settings explained:
 * **Aspect ratio**: use this aspect ratio for the video. Fit -- fits the screen; Zoom -- assumes 16/9 and zooms to 4/3 of the size (for letterboxed 16:9 within 4:3 broadcasting)
 * **Video decoder**: use Auto or Hardware, unless you have problems
 * **Buffer size**: size of playback buffer, in video frames. Set to 0 for low latency if you have very stable network connection; a small number (2 or 3) is recommended.
-* **Pace video to real time**: keep enabled, unless you want the lowest possible latency. If disabled, the frames are played as soon as they arrive, which results in stuttering and audio/video desync.
+* **Controlling mode**: *On interaction* (default) switches to the low latency mode for 5 seconds after a keypress, tap or swipe. *Always* keeps it on permanently: the frames are played as soon as they arrive, which gives the lowest possible latency, but results in stuttering and audio/video desync. *Never* always plays through the buffer.
 * **Low latency mode**: instruct Android decoder to use low-latency mode, if available. Keep On, unless you have audio/video sync or other problems.
-* **Fast video resume**: if on, resume video immediately upon returning from the Settings (will be glitched until a next Key frame). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, keep On.
+* **Fast video relaunch**: if on, resume video immediately upon returning from the Settings, starting with the last received Key frame (can be glitched until the next one). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, keep On.
 

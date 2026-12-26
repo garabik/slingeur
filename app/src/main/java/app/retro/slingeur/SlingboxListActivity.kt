@@ -17,8 +17,8 @@ import android.widget.Spinner
 import android.widget.TextView
 
 /**
- * Add/remove/edit the saved Slingbox list (host/port/password/videoSource
- * each). No fixed cap on how many -- rows are built and torn down in plain
+ * Add/remove/edit the saved Slingbox list (connection details and stream
+ * parameters of each). No fixed cap on how many -- rows are built and torn down in plain
  * Kotlin (addView/removeView) rather than a RecyclerView, since this is a
  * handful of rows at most, not a long scrolling list.
  */

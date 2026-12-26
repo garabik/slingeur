@@ -12,9 +12,8 @@
         <item name="android:textColor">#808080</item>
     </style>
 
-    <!-- IR remote button: transparent-ish outlined box with a label inside,
-         rather than a stock solid Android Button, so the video stays visible
-         through it. -->
+    <!-- IR remote button: translucent pill with a label inside, rather than a stock
+         solid Android Button, so the video stays visible through it. -->
     <style name="IrButton">
         <item name="android:layout_width">56dp</item>
         <item name="android:layout_height">56dp</item>

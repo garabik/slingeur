@@ -159,8 +159,9 @@ object AsfHeader {
 }
 
 /**
- * Builds a standard MPEG-4 AudioSpecificConfig for plain AAC-LC, since the box's
- * own WAVEFORMATEX extra-data bytes are not a usable one (see [AsfHeader] doc).
+ * Builds a standard MPEG-4 AudioSpecificConfig for plain AAC-LC from the sample
+ * rate and channel count, rather than relying on the box's own WAVEFORMATEX
+ * extra data, which not every box family provides (see [AsfHeader] doc).
  */
 object AacConfig {
     private val SAMPLE_RATES = intArrayOf(
