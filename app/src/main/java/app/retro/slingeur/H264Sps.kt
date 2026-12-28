@@ -18,8 +18,12 @@ import java.io.ByteArrayOutputStream
  * below are those of the H.264 specification (7.3.2.1.1 and E.1.1).
  */
 object H264Sps {
-    /** [sps] is the (possibly unchanged) NAL unit; [note] says what was done, for the log. */
-    class Result(val sps: ByteArray, val note: String)
+    /**
+     * [sps] is the (possibly unchanged) NAL unit; [note] says what was done,
+     * for the log. [width]/[height] are the real size of the video, 0 if they
+     * could not be read.
+     */
+    class Result(val sps: ByteArray, val note: String, val width: Int = 0, val height: Int = 0)
 
     // The profiles whose SPS has the chroma_format_idc etc. fields.
     private val HIGH_PROFILES = setOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)
@@ -45,8 +49,10 @@ object H264Sps {
         r.skip(8) // constraint flags
         val level = r.bits(8)
         r.ue() // seq_parameter_set_id
+        var chromaFormat = 1 // 4:2:0
         if (profile in HIGH_PROFILES) {
-            if (r.ue() == 3) r.skip(1) // chroma_format_idc, separate_colour_plane_flag
+            chromaFormat = r.ue()
+            if (chromaFormat == 3) r.skip(1) // separate_colour_plane_flag
             r.ue() // bit_depth_luma_minus8
             r.ue() // bit_depth_chroma_minus8
             r.skip(1) // qpprime_y_zero_transform_bypass_flag
@@ -64,16 +70,23 @@ object H264Sps {
         }
         val refFrames = r.ue() // max_num_ref_frames
         r.skip(1) // gaps_in_frame_num_value_allowed_flag
-        r.ue() // pic_width_in_mbs_minus1
-        r.ue() // pic_height_in_map_units_minus1
-        if (r.bits(1) == 0) r.skip(1) // frame_mbs_only_flag, mb_adaptive_frame_field_flag
+        var width = (r.ue() + 1) * 16 // pic_width_in_mbs_minus1
+        var height = (r.ue() + 1) * 16 // pic_height_in_map_units_minus1
+        val fieldsPerUnit = 2 - r.bits(1) // frame_mbs_only_flag
+        height *= fieldsPerUnit
+        if (fieldsPerUnit == 2) r.skip(1) // mb_adaptive_frame_field_flag
         r.skip(1) // direct_8x8_inference_flag
-        if (r.bits(1) == 1) repeat(4) { r.ue() } // frame_cropping_flag, offsets
+        if (r.bits(1) == 1) { // frame_cropping_flag
+            val unitX = if (chromaFormat == 1 || chromaFormat == 2) 2 else 1
+            val unitY = (if (chromaFormat == 1) 2 else 1) * fieldsPerUnit
+            width -= (r.ue() + r.ue()) * unitX // left, right
+            height -= (r.ue() + r.ue()) * unitY // top, bottom
+        }
         val vuiFlagPos = r.pos
         val hasVui = r.bits(1) == 1
 
-        val found = "profile=$profile level=$level refFrames=$refFrames vui=$hasVui"
-        if (hasVui || refFrames > 1) return Result(nal, "SPS left as is ($found)")
+        val found = "${width}x$height profile=$profile level=$level refFrames=$refFrames vui=$hasVui"
+        if (hasVui || refFrames > 1) return Result(nal, "SPS left as is ($found)", width, height)
 
         val w = BitWriter()
         w.copy(rbsp, vuiFlagPos)
@@ -90,7 +103,7 @@ object H264Sps {
         w.ue(0) // max_num_reorder_frames
         w.ue(refFrames) // max_dec_frame_buffering
         w.bits(1, 1) // rbsp_stop_one_bit
-        return Result(escape(w.toByteArray()), "SPS: added max_num_reorder_frames=0 ($found)")
+        return Result(escape(w.toByteArray()), "SPS: added max_num_reorder_frames=0 ($found)", width, height)
     }
 
     /** Removes the emulation prevention bytes (00 00 03 -> 00 00). */

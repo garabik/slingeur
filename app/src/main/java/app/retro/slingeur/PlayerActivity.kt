@@ -1982,13 +1982,18 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         // cold-start path rather than assuming nothing changed).
         if (settingsPending && running) {
             val box = AppSettings.activeBox(this)
-            val changed = box == null ||
+            // Only a real box is ever sent these; a Slinger server or a local
+            // file has parameters of its own.
+            val ignored = box != null &&
+                (SlingboxType.isSlingerServer(box.slingboxType) || SlingboxType.isLocalFile(box.slingboxType))
+            val changed = box == null || !ignored && (
                 box.resolution != activeResolution ||
                 box.frameRate != activeFrameRate ||
                 box.videoBandwidth != activeVideoBandwidth ||
                 box.videoSmoothness != activeVideoSmoothness ||
                 box.iframeRate != activeIframeRate ||
                 box.audioBitRate != activeAudioBitRate
+            )
             settingsResumeMode = if (changed) VideoResumeMode.PARAMS_CHANGED else VideoResumeMode.FAST
         }
     }
@@ -3511,6 +3516,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             val spsResult = H264Sps.withoutReordering(boxSps)
             val sps = spsResult.sps
             android.util.Log.d("SlingboxPlayer", "[video] ${spsResult.note}")
+            // The size stated in the video itself is the real one, whatever
+            // the ASF header or our own settings say.
+            if (spsResult.width > 0 && spsResult.height > 0) {
+                vWidth = spsResult.width
+                vHeight = spsResult.height
+                lastVideoWidth = vWidth
+                lastVideoHeight = vHeight
+            }
             // Cached for a possible FAST Settings-resume later (see
             // resumeVideoForSettings) -- not cleared here even though this
             // function can run again later in the session (a key frame's
