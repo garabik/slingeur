@@ -139,6 +139,27 @@ class SlingboxClient(
             )
         }
 
+        /**
+         * Where slingbox_server.py may expect IR commands for the box streamed
+         * from [streamPath], in the order to try them. It has two URL schemes:
+         *
+         * - one box ([SLINGBOX] in config.ini): stream at /urlbase, or at / if
+         *   urlbase is empty; remote at /Remote
+         * - several ([SLINGBOXES]): stream at /urlbase/box, or at /box if
+         *   urlbase is empty; remote at /Remote/box
+         *
+         * A path with a single component can be either, hence two candidates.
+         * The wrong one is answered with 404 before any key is sent.
+         */
+        fun remotePathsFor(streamPath: String): List<String> {
+            val parts = streamPath.substringBefore('?').split('/').filter { it.isNotEmpty() }
+            return when (parts.size) {
+                0 -> listOf("/Remote")
+                1 -> listOf("/Remote", "/Remote/${parts[0]}")
+                else -> listOf("/Remote/${parts.last()}")
+            }
+        }
+
         private fun opcodeName(opcode: Int): String = when (opcode) {
             0x67 -> "LOGIN"
             0xc6 -> "SETUP_DYNAMIC_KEY"
@@ -586,6 +607,7 @@ class SlingboxClient(
      */
     fun openHttpVideoStream(path: String = "/slingbox"): StreamStart {
         log("Connecting to Slinger server stream ...")
+        remotePaths = remotePathsFor(path)
         return connectAndParseAsfOverHttp(host, port, path)
     }
 
@@ -683,31 +705,48 @@ class SlingboxClient(
      */
     fun sendHttpIrCommand(value: String): Boolean {
         return try {
-            Socket().use { s ->
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(host, port), 10_000)
-                s.soTimeout = 10_000
-                val body = "key=" + java.net.URLEncoder.encode(value, "UTF-8")
-                val bodyBytes = body.toByteArray(Charsets.US_ASCII)
-                val request = "POST /Remote HTTP/1.1\r\n" +
-                    "Host: $host:$port\r\n" +
-                    "Content-Type: application/x-www-form-urlencoded\r\n" +
-                    "Content-Length: ${bodyBytes.size}\r\n" +
-                    "Connection: close\r\n\r\n"
-                val out = s.getOutputStream()
-                out.write(request.toByteArray(Charsets.US_ASCII))
-                out.write(bodyBytes)
-                out.flush()
-                // Drain the response so the request completes cleanly server-side;
-                // the page body itself isn't needed.
-                val input = s.getInputStream()
-                val buf = ByteArray(4096)
-                while (input.read(buf) >= 0) { /* discard */ }
+            val paths = remotePaths
+            for (path in paths) {
+                val status = postIrCommand(path, value)
+                if (status == 404) continue // not this box's address, see remotePathsFor()
+                if (status !in 200..299) break
+                remotePaths = listOf(path) // go straight there from now on
+                return true
             }
-            true
+            log("Slinger server refused the IR command (tried ${paths.joinToString()})")
+            false
         } catch (e: Exception) {
             log("Slinger server IR POST failed: $e")
             false
+        }
+    }
+
+    // See remotePathsFor(). Set when the stream is opened, narrowed down to the
+    // one that works by the first IR command sent.
+    @Volatile private var remotePaths = listOf("/Remote")
+
+    /** Returns the HTTP status code, or -1 if there was no proper answer. */
+    private fun postIrCommand(path: String, value: String): Int {
+        Socket().use { s ->
+            s.tcpNoDelay = true
+            s.connect(InetSocketAddress(host, port), 10_000)
+            s.soTimeout = 10_000
+            val body = "key=" + java.net.URLEncoder.encode(value, "UTF-8")
+            val bodyBytes = body.toByteArray(Charsets.US_ASCII)
+            val request = "POST $path HTTP/1.1\r\n" +
+                "Host: $host:$port\r\n" +
+                "Content-Type: application/x-www-form-urlencoded\r\n" +
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            val out = s.getOutputStream()
+            out.write(request.toByteArray(Charsets.US_ASCII))
+            out.write(bodyBytes)
+            out.flush()
+            // Read to the end so the request completes cleanly server-side;
+            // only the status line ("HTTP/1.1 200 OK") is of interest.
+            val response = s.getInputStream().readBytes()
+            val statusLine = String(response, 0, minOf(response.size, 64), Charsets.ISO_8859_1).lineSequence().first()
+            return statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
         }
     }
 
