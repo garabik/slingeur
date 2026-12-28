@@ -8,6 +8,7 @@
     - fix marginal errors on video resume
     - better handling of resolution change
     - several other minor issues
+    - fix using remote control streaming from slingbox_server.py with several slingboxes
 2026-12-21: version 1.4
     - fix several instances of video corruption
     - fix oscillations in A/V offset

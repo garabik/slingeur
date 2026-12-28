@@ -68,7 +68,7 @@ platform SDK, nothing extra to fetch. Built APK ends up at
    If connecting to a Slinger server, password and all other settings will
    be ignored, those in server's `config.ini` will be used. You can use
    `http://server:port/baseurl` in the host field, if it has the `port`, the value from
-   the port field will be ignored..
+   the port field will be ignored.
 2. **Play**: select a box and tap *Play*.
 3. **While watching**:
    - Tap the video to show/hide the remote and top bar.
@@ -108,7 +108,7 @@ less usability. Slinger custom remotes are not supported.
 * R / Y / B / G (uppercase, with a shift): coloured buttons (find/txt/audio/vmod)
 * Dedicated colour keys:    the same coloured buttons as above
 * Channel Up / Channel Down: channel up/down (same as the on-screen up/down buttons)
-* Media keys (Play / Pause / Play-Pause / Stop / Rewind / FF / Record: Media control
+* Media keys (Play / Pause / Play-Pause / Stop / Rewind / FF / Record): Media control
 * Tab / w:   Open Settings
 * long-press Menu / Settings key: Open Settings
 * Menu:  Menu
@@ -118,7 +118,7 @@ less usability. Slinger custom remotes are not supported.
 * long-press c:  Toggle onscreen remote, make it navigable
 * long-press OK:    the same as long-press c
 * teletext key:     the same as long-press c
-* a / Captions: Cycle aspect ratio (4:3, 16:9, zoom 4/3, fit screen)
+* a / Captions: Cycle aspect ratio (4:3, 16:9, fit screen, zoom 4/3)
 
 For limited physical remotes (such as those commonly used with Android TV), you
 can long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
