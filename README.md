@@ -5,19 +5,19 @@ to a Slingbox, if reachable by an IP number (or DNS record); or to a
 running Gerry Dazoo's [Slinger server](https://github.com/GerryDazoo/Slinger)
 as an alternative to an existing Slinger player or `ffplay`.
 
-Current package is here: https://github.com/garabik/slingeur/releases/download/v1.4/slingeur-1.4-debug.apk
+Current package is here: https://github.com/garabik/slingeur/releases/download/v1.5/slingeur-1.5-debug.apk
 
 
-*Warning*: this is vibe-coded, with the help of Claude Sonnet 5. Claude wrote
-all the code, based on Python implementation of Slinger server, video stream
-capture analysis and a lot of debugging and error-hunting, without access to an
-original client. It took about one week of intense discussion and iterative
-extending and testing, on and off, and a month of chasing disturbing playback bugs.
+*Warning*: this is vibe-coded, with the help of Claude Sonnet 5 and later Opus
+5.6. Claude wrote all the code, based on Python implementation of Slinger
+server, video stream capture analysis and a lot of debugging and error-hunting,
+without access to an original client. It took about one week of intense
+discussion and iterative extending and testing, on and off, and two months of
+chasing disturbing playback bugs.
 
-This has been tested only with Slingbox ProHD, because this is all I have
-(technically, I own also a Slingbox Solo, but without a wall adapter).
+This has been tested only with Slingbox ProHD and 500.
 
-Worth repeating for new users: if installing a Slinbox, make sure outgoing TCP
+Worth repeating for new users: if installing a Slingbox, make sure outgoing TCP
 port 5678 is blocked (or the Slingbox cannot reach wide internet), otherwise it
 will be intentionally bricked by Sling Media.
 
@@ -38,7 +38,7 @@ talks to a Slingbox (Solo/Pro/ProHD, or 350/500/M1/M2/240) directly over its
 own protocol, or to a `slingbox_server.py` instance over plain HTTP ("Slinger
 server" mode).
 
-The minimun required Android version is 5.0 (Lollipop, untested).
+The minimum required Android version is 5.0 (Lollipop, untested).
 
 ## License
 
@@ -62,12 +62,12 @@ platform SDK, nothing extra to fetch. Built APK ends up at
 
 ## Usage
 
-1. **Add a Slingbox**: on the main screen, tap *Manage Slingboxes...* and add
+1. **Add a Slingbox**: on the main screen, tap *Manage Slingboxes* and add
    one (name, host, port, password, video source, type). Multiple boxes can
    be saved; pick the active one with the radio list on the main screen.
    If connecting to a Slinger server, password and all other settings will
    be ignored, those in server's `config.ini` will be used. You can use
-   `http://server:port/baseurl` in the host field, in that case the value from
+   `http://server:port/baseurl` in the host field, if it has the `port`, the value from
    the port field will be ignored..
 2. **Play**: select a box and tap *Play*.
 3. **While watching**:
@@ -78,7 +78,7 @@ platform SDK, nothing extra to fetch. Built APK ends up at
    - Pinch to zoom (up to 4×); drag to pan while zoomed, double tap to
      return to normal size.
    - *Custom* on the remote opens a grid with all the raw IR codes (1 to 81).
-4. **Settings** (gear icon on the remote, or `Tab`/`w`/long-press `Menu` on a keyboard):
+4. **Settings** (on the remote, or `Tab`/`w`/long-press `Menu` on a keyboard):
    resolution/bitrate/etc. for the current box, plus shared player
    preferences (aspect ratio, decoder, controlling mode, buffer size,
    fullscreen, clock, debug line). Back cancels without saving.
@@ -107,7 +107,7 @@ less usability. Slinger custom remotes are not supported.
 * p:    Power
 * R / Y / B / G (uppercase, with a shift): coloured buttons (find/txt/audio/vmod)
 * Dedicated colour keys:    the same coloured buttons as above
-* Channel Up / Channel Down: channel up/down (same as the on-screen channel buttons)
+* Channel Up / Channel Down: channel up/down (same as the on-screen up/down buttons)
 * Media keys (Play / Pause / Play-Pause / Stop / Rewind / FF / Record: Media control
 * Tab / w:   Open Settings
 * long-press Menu / Settings key: Open Settings
@@ -118,8 +118,7 @@ less usability. Slinger custom remotes are not supported.
 * long-press c:  Toggle onscreen remote, make it navigable
 * long-press OK:    the same as long-press c
 * teletext key:     the same as long-press c
-* a / Captions: Cycle aspect ratio (16:9, 4:3, zoom 4/3, fit screen)
-* w: Open Settings
+* a / Captions: Cycle aspect ratio (4:3, 16:9, zoom 4/3, fit screen)
 
 For limited physical remotes (such as those commonly used with Android TV), you
 can long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
@@ -150,5 +149,5 @@ Some of the settings explained:
 * **Buffer size**: size of playback buffer, in video frames. Set to 0 for low latency if you have very stable network connection; a small number (2 or 3) is recommended.
 * **Controlling mode**: *Always* submits A/V frames to the decoder as soon as they arrive, ensuring the lowest possible latency for remote events (causes A/V desynchronization and stuttering); *On interaction* (default) changes to that mode for 5 seconds after a keypress, tap or swipe;  *Never* always plays through the buffer.
 * **Low latency mode**: instruct Android decoder to use low-latency mode, if available. Keep On, unless you have audio/video sync or other problems.
-* **Fast video relaunch**: if on, resume video immediately upon returning from the Settings, starting with the last received Key frame (can be glitched until the next one). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, keep On.
+* **Fast video relaunch**: if on, resume video immediately upon returning from the Settings, starting with the last received Key frame (can be glitched until the next one). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, switch to On.
 
