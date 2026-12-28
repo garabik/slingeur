@@ -121,8 +121,8 @@ less usability. Slinger custom remotes are not supported.
 * a / Captions: Cycle aspect ratio (16:9, 4:3, zoom 4/3, fit screen)
 * w: Open Settings
 
-For limited physical remotes (such as those commonly used with Android TV), you can
-long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
+For limited physical remotes (such as those commonly used with Android TV), you
+can long-press OK (or the TELETEXT key, if there is one) to bring the on-screen
 remote up, and then use the D-pad keys and OK to navigate virtual remote
 buttons. However, long-pressing the OK will also fire an extra OK remote event
 (and long-pressing the Menu key will fire an extra Menu remote control event),
@@ -148,7 +148,7 @@ Some of the settings explained:
 * **Aspect ratio**: use this aspect ratio for the video. Fit -- fits the screen; Zoom -- assumes 16/9 and zooms to 4/3 of the size (for letterboxed 16:9 within 4:3 broadcasting)
 * **Video decoder**: use Auto or Hardware, unless you have problems
 * **Buffer size**: size of playback buffer, in video frames. Set to 0 for low latency if you have very stable network connection; a small number (2 or 3) is recommended.
-* **Controlling mode**: *On interaction* (default) switches to the low latency mode for 5 seconds after a keypress, tap or swipe. *Always* keeps it on permanently: the frames are played as soon as they arrive, which gives the lowest possible latency, but results in stuttering and audio/video desync. *Never* always plays through the buffer.
+* **Controlling mode**: *Always* submits A/V frames to the decoder as soon as they arrive, ensuring the lowest possible latency for remote events (causes A/V desynchronization and stuttering); *On interaction* (default) changes to that mode for 5 seconds after a keypress, tap or swipe;  *Never* always plays through the buffer.
 * **Low latency mode**: instruct Android decoder to use low-latency mode, if available. Keep On, unless you have audio/video sync or other problems.
 * **Fast video relaunch**: if on, resume video immediately upon returning from the Settings, starting with the last received Key frame (can be glitched until the next one). Otherwise, keep playing just the audio until the next Key frame. Some cheap chipsets crash when checked; if this works for you, keep On.
 
