@@ -1,3 +1,13 @@
+2026-12-28: version 1.5
+    - fix more small A/V oscillations
+    - replace "Pace video to real time" with controlling mode
+    - add "Custom" remote buttons
+    - double tap while zoomed resets the zoom
+    - automatic reconnect when network connection lost
+    - detailed log moved to settings
+    - fix marginal errors on video resume
+    - better handlilng of resolution change
+    - several other minor issues
 2026-12-21: version 1.4
     - fix several instances of video corruption
     - fix oscillations in A/V offset
