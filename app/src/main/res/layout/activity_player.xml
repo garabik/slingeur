@@ -136,11 +136,10 @@
     </LinearLayout>
 
     <!-- Full remote, replicating ABCryptobox_Remote.html's button blocks.
-         Each button's android:tag carries the IR keycode(s) exactly like the
-         HTML's value="..." attribute; a comma-separated tag (see the 555/
-         666/999 macro buttons) is sent as a sequence of keycodes rather than
-         one. PlayerActivity wires every tagged Button under irGrid generically,
-         so adding a button here needs no matching Kotlin code. The whole
+         Each button's android:tag is its name in res/raw/default_remote.txt,
+         which says what its label is and what it does; only the place, style
+         and text size are set here. A new button needs a line there and an
+         element here, no Kotlin code. The whole
          thing is wider than any phone/tablet screen, so it lives in a
          HorizontalScrollView for drag to pan; irGridContent (not the
          ScrollView itself) is the one marked clickable, so a tap on a gap
@@ -165,32 +164,25 @@
 
             <!-- Block: app controls (Settings/Aspect/Relogin/Quit), stacked at
                  the very left so they're always reachable without panning,
-                 and so they no longer sit behind the top debug bar. These
-                 are NOT IR buttons, deliberately left without an
-                 android:tag, so wireIrButtons() skips them and their own
-                 explicit click listeners (set in PlayerActivity) keep
-                 working unchanged. -->
+                 and so they no longer sit behind the top debug bar. -->
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:orientation="vertical" android:layout_marginEnd="16dp">
                 <Button
-                    android:id="@+id/settingsButton"
+                    android:tag="settings"
                     style="@style/AppControlButton"
-                    android:text="SETTINGS"
                     android:textSize="9sp" />
                 <Button
                     android:id="@+id/aspectButton"
+                    android:tag="aspect"
                     style="@style/AppControlButton"
-                    android:text="16:9"
                     android:textSize="13sp" />
                 <Button
-                    android:id="@+id/reloginButton"
+                    android:tag="relogin"
                     style="@style/AppControlButton"
-                    android:text="RELOGIN"
                     android:textSize="9sp" />
                 <Button
-                    android:id="@+id/quitButton"
+                    android:tag="quit"
                     style="@style/AppControlButton"
-                    android:text="QUIT"
                     android:textSize="11sp" />
             </LinearLayout>
 
@@ -202,55 +194,55 @@
                 android:layout_marginEnd="16dp" android:columnCount="3" android:rowCount="4">
 
                 <Button style="@style/IrButtonRed" android:layout_row="0" android:layout_column="0"
-                    android:tag="1" android:text="PWR" android:textColor="#FF5555" android:textSize="13sp" />
+                    android:tag="power" android:textColor="#FF5555" android:textSize="13sp" />
                 <Space android:layout_width="56dp" android:layout_height="56dp" android:layout_row="0" android:layout_column="1" />
                 <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2"
-                    android:tag="8" android:text="MUTE" android:textSize="11sp" />
+                    android:tag="mute" android:textSize="11sp" />
 
                 <Button style="@style/IrButton" android:layout_row="1" android:layout_column="0"
-                    android:tag="33" android:text="MENU" android:textSize="11sp" />
+                    android:tag="menu" android:textSize="11sp" />
                 <Button style="@style/IrButton" android:layout_row="1" android:layout_column="1"
-                    android:tag="38" android:text="▲" android:textSize="22sp" />
+                    android:tag="up" android:textSize="22sp" />
                 <Button style="@style/IrButton" android:layout_row="1" android:layout_column="2"
-                    android:tag="36" android:text="EXIT" android:textSize="11sp" />
+                    android:tag="exit" android:textSize="11sp" />
 
                 <Button style="@style/IrButton" android:layout_row="2" android:layout_column="0"
-                    android:tag="40" android:text="◀" android:textSize="22sp" />
-                <Button android:id="@+id/irOkButton" style="@style/IrButton" android:layout_row="2" android:layout_column="1"
-                    android:tag="42" android:text="OK" android:textSize="15sp" />
+                    android:tag="left" android:textSize="22sp" />
+                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="1"
+                    android:tag="ok" android:textSize="15sp" />
                 <Button style="@style/IrButton" android:layout_row="2" android:layout_column="2"
-                    android:tag="41" android:text="▶" android:textSize="22sp" />
+                    android:tag="right" android:textSize="22sp" />
 
                 <Button style="@style/IrButton" android:layout_row="3" android:layout_column="0"
-                    android:tag="21" android:text="LAST" android:textSize="11sp" />
+                    android:tag="last" android:textSize="11sp" />
                 <Button style="@style/IrButton" android:layout_row="3" android:layout_column="1"
-                    android:tag="39" android:text="▼" android:textSize="22sp" />
+                    android:tag="down" android:textSize="22sp" />
                 <Button style="@style/IrButton" android:layout_row="3" android:layout_column="2"
-                    android:tag="35" android:text="EPG" android:textSize="11sp" />
+                    android:tag="epg" android:textSize="11sp" />
             </GridLayout>
 
             <!-- Block: info / favourites, stacked vertically to save width -->
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:orientation="vertical" android:layout_marginEnd="16dp">
-                <Button style="@style/IrButtonWide" android:tag="46" android:text="INFO" />
-                <Button style="@style/IrButtonWide" android:tag="63" android:text="FAV" />
+                <Button style="@style/IrButtonWide" android:tag="info" />
+                <Button style="@style/IrButtonWide" android:tag="fav" />
             </LinearLayout>
 
             <!-- Block: numeric keypad -->
             <GridLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:layout_marginEnd="16dp" android:columnCount="3" android:rowCount="4">
-                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="0" android:tag="9" android:text="1" />
-                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="1" android:tag="10" android:text="2" />
-                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2" android:tag="11" android:text="3" />
-                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="0" android:tag="12" android:text="4" />
-                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="1" android:tag="13" android:text="5" />
-                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="2" android:tag="14" android:text="6" />
-                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="0" android:tag="15" android:text="7" />
-                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="1" android:tag="16" android:text="8" />
-                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="2" android:tag="17" android:text="9" />
-                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="0" android:tag="44" android:text="PG+" android:textSize="11sp" />
-                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="1" android:tag="18" android:text="0" />
-                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="2" android:tag="43" android:text="PG-" android:textSize="11sp" />
+                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="0" android:tag="digit_1" />
+                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="1" android:tag="digit_2" />
+                <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2" android:tag="digit_3" />
+                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="0" android:tag="digit_4" />
+                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="1" android:tag="digit_5" />
+                <Button style="@style/IrButton" android:layout_row="1" android:layout_column="2" android:tag="digit_6" />
+                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="0" android:tag="digit_7" />
+                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="1" android:tag="digit_8" />
+                <Button style="@style/IrButton" android:layout_row="2" android:layout_column="2" android:tag="digit_9" />
+                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="0" android:tag="page_up" android:textSize="11sp" />
+                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="1" android:tag="digit_0" />
+                <Button style="@style/IrButton" android:layout_row="3" android:layout_column="2" android:tag="page_down" android:textSize="11sp" />
             </GridLayout>
 
             <!-- Block: source / subtitles / tv-radio, the four colour keys,
@@ -259,41 +251,43 @@
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:orientation="vertical" android:layout_marginEnd="16dp">
                 <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal">
-                    <Button style="@style/IrButtonWide" android:tag="64" android:text="SAT" />
-                    <Button style="@style/IrButtonWide" android:tag="71" android:text="SUB" />
-                    <Button style="@style/IrButtonWide" android:tag="69" android:text="TV/R" android:textSize="11sp" />
+                    <Button style="@style/IrButtonWide" android:tag="sat" />
+                    <Button style="@style/IrButtonWide" android:tag="subtitles" />
+                    <Button style="@style/IrButtonWide" android:tag="tv_radio" android:textSize="11sp" />
                 </LinearLayout>
                 <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal">
-                    <Button style="@style/IrButtonWideRed" android:tag="74" android:text="FIND" android:textSize="11sp" />
-                    <Button style="@style/IrButtonWideGreen" android:tag="75" android:text="VMOD" android:textSize="11sp" />
-                    <Button style="@style/IrButtonWideYellow" android:tag="76" android:text="TXT" />
-                    <Button style="@style/IrButtonWideBlue" android:tag="77" android:text="AUDIO" android:textSize="10sp" />
+                    <Button style="@style/IrButtonWideRed" android:tag="red" android:textSize="11sp" />
+                    <Button style="@style/IrButtonWideGreen" android:tag="green" android:textSize="11sp" />
+                    <Button style="@style/IrButtonWideYellow" android:tag="yellow" />
+                    <Button style="@style/IrButtonWideBlue" android:tag="blue" android:textSize="10sp" />
                 </LinearLayout>
                 <GridLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                     android:columnCount="3" android:rowCount="2">
-                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="0" android:tag="26" android:text="II" android:textSize="18sp" />
-                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="1" android:tag="27" android:text="«" android:textSize="22sp" />
-                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2" android:tag="28" android:text="»" android:textSize="22sp" />
-                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="0" android:tag="29" android:text="●" android:textSize="22sp" android:textColor="#FF5555" />
-                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="1" android:tag="24" android:text="▶" android:textSize="22sp" />
-                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="2" android:tag="25" android:text="■" android:textSize="22sp" />
+                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="0" android:tag="pause" android:textSize="18sp" />
+                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="1" android:tag="rewind" android:textSize="22sp" />
+                    <Button style="@style/IrButton" android:layout_row="0" android:layout_column="2" android:tag="forward" android:textSize="22sp" />
+                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="0" android:tag="record" android:textSize="22sp" android:textColor="#FF5555" />
+                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="1" android:tag="play" android:textSize="22sp" />
+                    <Button style="@style/IrButton" android:layout_row="1" android:layout_column="2" android:tag="stop" android:textSize="22sp" />
                 </GridLayout>
             </LinearLayout>
 
             <!-- Block: quick-channel macros (each sends several keycodes in
-                 sequence), stacked vertically to save width. "Custom" below
-                 999 toggles customGrid's own visibility (see
-                 PlayerActivity.toggleCustomGrid()); deliberately no
-                 android:tag, same reasoning as the app-controls block's own
-                 Settings/Aspect/Relogin/Quit buttons, since it's a UI
-                 toggle, not an IR button. -->
+                 sequence), stacked vertically to save width, and the button
+                 that shows and hides customGrid below. -->
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:orientation="vertical">
-                <Button style="@style/IrButtonWide" android:tag="46,13,13,13" android:text="555" />
-                <Button style="@style/IrButtonWide" android:tag="46,14,14,14" android:text="666" />
-                <Button style="@style/IrButtonWide" android:tag="46,17,17,17,39,39" android:text="999" />
-                <Button android:id="@+id/customButton" style="@style/IrButtonWide" android:text="Custom" android:textSize="10sp" />
+                <Button style="@style/IrButtonWide" android:tag="macro_1" />
+                <Button style="@style/IrButtonWide" android:tag="macro_2" />
+                <Button style="@style/IrButtonWide" android:tag="macro_3" />
+                <Button style="@style/IrButtonWide" android:tag="custom" android:textSize="10sp" />
             </LinearLayout>
+
+            <!-- Block: buttons that the user's own remote adds to the ones
+                 above; see PlayerActivity.buildExtraGrid(). -->
+            <android.widget.GridLayout android:id="@+id/extraGrid" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:layout_marginStart="16dp"
+                android:rowCount="4" android:visibility="gone" />
 
             <!-- Block: expandable grid of every raw IR code 1-81 (4 rows x
                  21 columns; the last column only has code 81 in its first
@@ -306,7 +300,7 @@
                  (see showControls()) rather than remembered; deliberately
                  not persisted to AppSettings. Starts empty:
                  PlayerActivity.buildCustomGrid() populates its 81 buttons in
-                 code (tag = the tapped code itself, text = the existing
+                 code (text = the existing
                  button's own label wherever that code already has one
                  elsewhere on this remote, otherwise the bare two-digit
                  number); see that function's own comment for why

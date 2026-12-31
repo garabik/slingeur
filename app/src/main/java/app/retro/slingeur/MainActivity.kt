@@ -32,6 +32,9 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.manageBoxesButton).setOnClickListener {
             startActivity(Intent(this, SlingboxListActivity::class.java))
         }
+        findViewById<Button>(R.id.manageRemotesButton).setOnClickListener {
+            startActivity(Intent(this, RemotesActivity::class.java))
+        }
         playLiveButton.setOnClickListener { onPlayLive() }
         settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
     }

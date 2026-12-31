@@ -50,5 +50,10 @@
             android:name=".SlingboxListActivity"
             android:exported="false"
             android:label="Manage Slingboxes" />
+
+        <activity
+            android:name=".RemotesActivity"
+            android:exported="false"
+            android:label="Manage remotes" />
     </application>
 </manifest>

@@ -137,7 +137,10 @@ data class SlingboxProfile(
     // file-picker button) of the local .asf file to play, only meaningful
     // when slingboxType is SlingboxType.KEY_LOCAL_FILE -- see PlayerActivity's
     // own isLocalFile branch in runSession(). Null for every other type.
-    val localFileUri: String? = null
+    val localFileUri: String? = null,
+    // The user's own remote for this box (see RemoteStore), null for the
+    // default one.
+    val remoteName: String? = null
 )
 
 /**
@@ -343,7 +346,8 @@ object AppSettings {
                         videoSmoothness = o.optInt("videoSmoothness", 0),
                         iframeRate = o.optInt("iframeRate", 15),
                         audioBitRate = o.optInt("audioBitRate", 64),
-                        localFileUri = o.optString("localFileUri", "").ifEmpty { null }
+                        localFileUri = o.optString("localFileUri", "").ifEmpty { null },
+                        remoteName = o.optString("remoteName", "").ifEmpty { null }
                     )
                 )
             }
@@ -393,6 +397,7 @@ object AppSettings {
             o.put("iframeRate", b.iframeRate)
             o.put("audioBitRate", b.audioBitRate)
             o.put("localFileUri", b.localFileUri ?: "")
+            o.put("remoteName", b.remoteName ?: "")
             arr.put(o)
         }
         prefs(context).edit().putString(KEY_BOXES_JSON, arr.toString()).apply()

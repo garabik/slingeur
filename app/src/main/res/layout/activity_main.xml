@@ -24,6 +24,9 @@
         <Button android:id="@+id/manageBoxesButton" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_marginTop="8dp" android:text="Manage Slingboxes..." />
 
+        <Button android:id="@+id/manageRemotesButton" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" android:text="Manage remotes..." />
+
         <Button android:id="@+id/playLiveButton" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_marginTop="12dp" android:text="Play" />
 

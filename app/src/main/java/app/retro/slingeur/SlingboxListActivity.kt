@@ -44,6 +44,7 @@ class SlingboxListActivity : Activity() {
         val password: EditText,
         val videoSource: EditText,
         val type: Spinner,
+        val remote: Spinner,
         val resolution: Spinner,
         val frameRate: EditText,
         val videoBandwidth: EditText,
@@ -61,6 +62,7 @@ class SlingboxListActivity : Activity() {
     )
 
     private val rows = ArrayList<RowViews>()
+    private val remoteNames by lazy { RemoteStore.names(this) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -196,6 +198,16 @@ class SlingboxListActivity : Activity() {
         type.setSelection(SlingboxType.indexOf(box.slingboxType))
         card.addView(type)
 
+        labeled("Remote (see Manage remotes)", card)
+        val remote = Spinner(this)
+        remote.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        remote.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item, listOf(RemotesActivity.DEFAULT_LABEL) + remoteNames
+        )
+        // -1 + 1 is the default one, also if the box's own no longer exists.
+        remote.setSelection(remoteNames.indexOf(box.remoteName) + 1)
+        card.addView(remote)
+
         labeled("Resolution", card)
         val resolution = Spinner(this)
         resolution.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -232,7 +244,7 @@ class SlingboxListActivity : Activity() {
         card.addView(removeButton)
 
         val rv = RowViews(
-            box.id, card, name, host, port, password, videoSource, type,
+            box.id, card, name, host, port, password, videoSource, type, remote,
             resolution, frameRate, videoBandwidth, videoSmoothness, iframeRate, audioBitRate,
             networkFieldsContainer, fileRow, fileLabel, box.localFileUri
         )
@@ -309,7 +321,8 @@ class SlingboxListActivity : Activity() {
                 videoSmoothness = (r.videoSmoothness.text.toString().trim().toIntOrNull() ?: 0).coerceIn(0, 64),
                 iframeRate = (r.iframeRate.text.toString().trim().toIntOrNull() ?: 15).coerceIn(1, 30),
                 audioBitRate = (r.audioBitRate.text.toString().trim().toIntOrNull() ?: 64).coerceIn(16, 96),
-                localFileUri = r.localFileUri
+                localFileUri = r.localFileUri,
+                remoteName = remoteNames.getOrNull(r.remote.selectedItemPosition - 1)
             )
         }
         AppSettings.saveBoxes(this, boxes)

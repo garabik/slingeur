@@ -82,10 +82,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var statusView: TextView
     private lateinit var debugOverlay: android.view.View
     private lateinit var debugInfoView: TextView
-    private lateinit var settingsButton: Button
     private lateinit var aspectButton: Button
-    private lateinit var reloginButton: Button
-    private lateinit var quitButton: Button
     private lateinit var irFlashView: TextView
     private lateinit var controlModeIndicatorView: View
     private lateinit var clockView: TextView
@@ -94,8 +91,10 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private var brightnessFeedbackHideRunnable: Runnable? = null
     private lateinit var irGrid: android.view.View
     private lateinit var irGridContent: android.view.View
-    private lateinit var customButton: Button
     private lateinit var customGrid: android.widget.GridLayout
+    private lateinit var extraGrid: android.widget.GridLayout
+    // What the remote's buttons, the keys and swipes do.
+    private lateinit var remoteConfig: RemoteConfig
     private lateinit var rootFrame: android.view.View
 
     @Volatile private var running = false
@@ -280,6 +279,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var hideControlsRunnable: Runnable? = null
     private val reloginRunnable = Runnable { startPlayback() }
+    private var isInForeground = false
     private var debugMessagesEnabled = false
     // "Detailed logcat logs" -- gates the high-volume/diagnostic Log.d
     // call sites scattered through this file (per-tick telemetry, per-
@@ -1195,18 +1195,16 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         statusView = findViewById(R.id.statusView)
         debugOverlay = findViewById(R.id.debugOverlay)
         debugInfoView = findViewById(R.id.debugInfoView)
-        settingsButton = findViewById(R.id.settingsButton)
         aspectButton = findViewById(R.id.aspectButton)
-        reloginButton = findViewById(R.id.reloginButton)
-        quitButton = findViewById(R.id.quitButton)
         irFlashView = findViewById(R.id.irFlashView)
         controlModeIndicatorView = findViewById(R.id.controlModeIndicatorView)
         clockView = findViewById(R.id.clockView)
         brightnessFeedbackView = findViewById(R.id.brightnessFeedbackView)
         irGrid = findViewById(R.id.irGrid)
         irGridContent = findViewById(R.id.irGridContent)
-        customButton = findViewById(R.id.customButton)
         customGrid = findViewById(R.id.customGrid)
+        extraGrid = findViewById(R.id.extraGrid)
+        remoteConfig = loadRemoteConfig()
         // Default: the remote's buttons are NOT reachable by D-pad focus-
         // search at all, even while visible -- this is what keeps a stock
         // Android device's physical/HW keyboard working exactly as before
@@ -1267,93 +1265,123 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         )
         rootFrame.setOnTouchListener { view, event -> onRootTouch(view, event) }
-        setRemoteClickListener(settingsButton) {
-            // See settingsPending's own comment -- lets the stream (network
-            // session, audio decode/playback) keep running underneath
-            // instead of a full logout+reconnect while Settings is up.
-            settingsPending = true
-            // See videoTeardownRequested's own comment -- stop/release the
-            // video decoder now, before SettingsActivity (and so Android
-            // abandoning this surface) even starts, and wait briefly for
-            // confirmation that actually happened. Bounded: on a quiet
-            // connection the session thread could still be blocked in a
-            // socket read when this fires and not notice the request for
-            // a little while -- in that case this just times out and
-            // launches Settings anyway, exactly the same (already
-            // accepted) risk level as before this existed, never worse.
-            val latch = java.util.concurrent.CountDownLatch(1)
-            videoTeardownLatch = latch
-            videoTeardownRequested = true
-            try {
-                latch.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-            }
-            startActivityForResult(Intent(this, SettingsActivity::class.java), SETTINGS_REQUEST_CODE)
-        }
-        setRemoteClickListener(aspectButton) { cycleAspectRatio() }
-        setRemoteClickListener(reloginButton) {
-            // stopPlayback() blocks briefly (bounded joins) same as
-            // quitButton's own click handler -- fine inline on the main
-            // thread. The new session is cancelled by onPause() if the player
-            // is left in the meantime; onResume() then starts one anyway.
-            stopPlayback()
-            uiHandler.removeCallbacks(reloginRunnable)
-            uiHandler.postDelayed(reloginRunnable, 2000)
-        }
-        setRemoteClickListener(quitButton) {
-            // stopPlayback() -> releaseSessionResources() already does a
-            // proper client.logout() before closing the socket, same as any
-            // other teardown -- just also finish the Activity afterward
-            // instead of letting onResume() reconnect.
-            stopPlayback()
-            finish()
-        }
-        setRemoteClickListener(customButton) { toggleCustomGrid() }
         // irGridContent is clickable (see its layout comment), so it absorbs
         // a tap landing on a gap between buttons. Nothing to do for such a
         // tap by itself, but it can still be the second half of a double tap
         // -- see isLikelyDoubleTapOnFreshRemote().
         setRemoteClickListener(irGridContent) {}
 
-        // Every Button under irGrid carries its IR code(s) as android:tag
-        // (a plain Int, or a comma-separated list for macro buttons like
-        // 555/666/999) -- exactly mirroring ABCryptobox_Remote.html's own
-        // value="..." attribute. Wiring it generically this way means a new
-        // remote button only needs a layout change, no matching Kotlin. Run
-        // before buildCustomGrid() below, deliberately -- customGrid is
-        // still empty at this point, so this walk never reaches its 81
-        // buttons at all; they set plain click listeners directly instead
-        // (the grid is always collapsed when the remote appears, so they
-        // can't be hit by the second half of a double tap).
+        // Every Button under irGrid carries its name in remoteConfig as
+        // android:tag. Run before the two grids below are filled, whose
+        // buttons are set up directly.
         wireIrButtons(irGrid)
+        buildExtraGrid()
         buildCustomGrid()
     }
 
-    // See customGrid's own layout comment. code -> the existing button's
-    // own label, for every code already reachable via a simpler button
-    // elsewhere on this remote -- deliberately not exhaustive (every other
-    // code just shows its own bare two-digit number in the grid, in
-    // italics -- see buildCustomGrid() -- to mark it as *not* one of
-    // these). Kept as one small table here rather than duplicated across
-    // 38 of the 81 hand-written Buttons customGrid would otherwise need.
-    private val customGridLabels: Map<Int, String> = mapOf(
-        1 to "PWR", 8 to "MUTE", 9 to "1", 10 to "2", 11 to "3", 12 to "4", 13 to "5",
-        14 to "6", 15 to "7", 16 to "8", 17 to "9", 18 to "0", 21 to "LAST", 24 to "▶",
-        25 to "■", 26 to "II", 27 to "«", 28 to "»", 29 to "●", 33 to "MENU", 35 to "EPG",
-        36 to "EXIT", 38 to "▲", 39 to "▼", 40 to "◀", 41 to "▶", 42 to "OK", 43 to "PG-",
-        44 to "PG+", 46 to "INFO", 63 to "FAV", 64 to "SAT", 69 to "TV/R", 71 to "SUB",
-        74 to "FIND", 75 to "VMOD", 76 to "TXT", 77 to "AUDIO"
-    )
+    private fun loadRemoteConfig(): RemoteConfig {
+        val name = AppSettings.activeBox(this)?.remoteName ?: return RemoteStore.default(this)
+        val text = RemoteStore.text(this, name)
+        if (text == null) {
+            toast("The remote \"$name\" is missing, using the default one")
+            return RemoteStore.default(this)
+        }
+        val parsed = RemoteStore.parse(this, text)
+        for (w in parsed.warnings) android.util.Log.w("SlingboxPlayer", "[remote] $name: $w")
+        return parsed.config
+    }
 
-    // customGrid's buttons are all the same 56dp square as the rest of the
-    // remote's plain IrButton-styled ones (not IrButtonWide's wider 66dp),
-    // so a label that already fits comfortably at IrButtonWide's own size
-    // elsewhere (INFO/TV-R/FIND/VMOD/AUDIO) still needs shrinking further
-    // here. Per-label, not per-length: several genuinely different-length
-    // labels (the single glyphs here) already have their own proven size
-    // from elsewhere on this exact 56dp button style, so reusing those
-    // outright is safer than re-deriving a length-based rule that might
-    // not actually fit them.
+    private fun openSettings() {
+        // See settingsPending's own comment -- lets the stream (network
+        // session, audio decode/playback) keep running underneath
+        // instead of a full logout+reconnect while Settings is up.
+        settingsPending = true
+        // See videoTeardownRequested's own comment -- stop/release the
+        // video decoder now, before SettingsActivity (and so Android
+        // abandoning this surface) even starts, and wait briefly for
+        // confirmation that actually happened. Bounded: on a quiet
+        // connection the session thread could still be blocked in a
+        // socket read when this fires and not notice the request for
+        // a little while -- in that case this just times out and
+        // launches Settings anyway, exactly the same (already
+        // accepted) risk level as before this existed, never worse.
+        val latch = java.util.concurrent.CountDownLatch(1)
+        videoTeardownLatch = latch
+        videoTeardownRequested = true
+        try {
+            latch.await(600, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        startActivityForResult(Intent(this, SettingsActivity::class.java), SETTINGS_REQUEST_CODE)
+    }
+
+    private fun relogin() {
+        // stopPlayback() blocks briefly (bounded joins) same as in
+        // quit() -- fine inline on the main thread. The new session is cancelled by onPause() if the player
+        // is left in the meantime; onResume() then starts one anyway.
+        stopPlayback()
+        uiHandler.removeCallbacks(reloginRunnable)
+        uiHandler.postDelayed(reloginRunnable, 2000)
+    }
+
+    private fun quit() {
+        // stopPlayback() -> releaseSessionResources() already does a
+        // proper client.logout() before closing the socket, same as any
+        // other teardown -- just also finish the Activity afterward
+        // instead of letting onResume() reconnect.
+        stopPlayback()
+        finish()
+    }
+
+    private fun runAction(action: RemoteConfig.Action) {
+        when (action) {
+            RemoteConfig.Action.SETTINGS -> openSettings()
+            RemoteConfig.Action.ASPECT -> cycleAspectRatio()
+            RemoteConfig.Action.RELOGIN -> relogin()
+            RemoteConfig.Action.QUIT -> quit()
+            RemoteConfig.Action.CUSTOM -> toggleCustomGrid()
+            RemoteConfig.Action.REMOTE -> onTap()
+            RemoteConfig.Action.REMOTE_NAV -> onLongPressShowRemote()
+            RemoteConfig.Action.ZOOM_IN -> cycleZoom()
+            RemoteConfig.Action.ZOOM_OUT -> cycleZoomOut()
+        }
+    }
+
+    // IR codes next to each other are sent together, like a macro. An action
+    // after some waits until they're sent, so that e.g. "1,@quit" works.
+    private fun runSteps(steps: List<RemoteConfig.Step>) {
+        val codes = ArrayList<Int>()
+        for ((i, step) in remoteConfig.resolve(steps).withIndex()) {
+            when (step) {
+                is RemoteConfig.Step.Ir -> codes.add(step.code)
+                is RemoteConfig.Step.App -> {
+                    if (codes.isNotEmpty()) {
+                        val rest = remoteConfig.resolve(steps).drop(i)
+                        sendIr(codes.joinToString(",")) { runSteps(rest) }
+                        return
+                    }
+                    runAction(step.action)
+                }
+                is RemoteConfig.Step.Press -> {} // replaced by resolve()
+            }
+        }
+        if (codes.isNotEmpty()) sendIr(codes.joinToString(","))
+    }
+
+    // For keys and swipes. The channel buttons aren't on the remote, so there's
+    // nothing else to show that something happened.
+    private fun runBinding(steps: List<RemoteConfig.Step>) {
+        for (step in steps) {
+            if (step is RemoteConfig.Step.Press && step.button in RemoteConfig.OFF_SCREEN) {
+                remoteConfig.buttons[step.button]?.label?.takeIf { it.isNotEmpty() }?.let { toast(it) }
+            }
+        }
+        runSteps(steps)
+    }
+
+    // For the 56dp square buttons of the grids built in code. The labels known
+    // here have the size they have elsewhere on the remote, or smaller if
+    // they're on a wider button there; others go by their length.
     private fun customGridTextSizeSp(label: String): Float = when (label) {
         "▲", "▼", "◀", "▶", "«", "»", "●", "■" -> 22f
         "II" -> 18f
@@ -1361,56 +1389,70 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         "PWR", "EPG", "FAV", "SAT", "SUB", "TXT", "PG+", "PG-" -> 12f
         "MUTE", "MENU", "EXIT", "LAST", "INFO", "TV/R", "FIND", "VMOD" -> 11f
         "AUDIO" -> 9f
-        else -> 13f // plain 1-2 digit numbers, same as IrButton's own default
+        else -> labelSizeSp(label)
     }
 
-    // Populates customGrid with one Button per raw IR code 1..81, 4 to a
-    // column (so it reads top-to-bottom within a column, then continues in
-    // the next one to the right) -- see customGrid's own layout comment
-    // for why this is built in code rather than by hand. Each button
-    // mirrors IrButton's own visual style (same background drawable, bold
-    // white text, same 56dp footprint) without actually applying that
-    // style object, since a style's layout_width/height/margin items only
-    // take effect through normal XML inflation, not when a View is
-    // constructed directly in code -- setting the same handful of
-    // properties here directly is simpler than working around that. A
-    // code with no existing button elsewhere (customGridLabels has
-    // nothing for it) shows its own bare code number instead, zero-padded
-    // to two digits for a uniform width, and in italics specifically to
-    // flag it as "not one of the existing buttons" at a glance -- every
-    // mapped label stays upright (Typeface.BOLD, not BOLD_ITALIC) and
-    // exactly as that other button already shows it, unpadded. Runs once,
-    // in onCreate(): cheap enough (81 plain Buttons) to build eagerly
-    // rather than tracking whether it's needed yet.
-    private fun buildCustomGrid() {
+    // For labels that aren't among the default ones.
+    private fun labelSizeSp(label: String): Float = when (label.length) {
+        0, 1, 2 -> 13f // same as IrButton's own default
+        3 -> 12f
+        4 -> 11f
+        5 -> 9f
+        else -> 8f
+    }
+
+    // Adds a button to one of the grids filled in code, 4 to a column. Mirrors
+    // IrButton's visual style without applying the style itself, whose layout_*
+    // items only take effect when a view is inflated from XML.
+    private fun addGridButton(grid: android.widget.GridLayout, index: Int, label: String, italic: Boolean): Button {
         val density = resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
+        val btn = Button(this)
+        btn.background = getDrawable(R.drawable.ir_button_bg)
+        btn.setTextColor(android.graphics.Color.WHITE)
+        btn.isAllCaps = false
+        btn.setTypeface(
+            btn.typeface,
+            if (italic) android.graphics.Typeface.BOLD_ITALIC else android.graphics.Typeface.BOLD
+        )
+        btn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, customGridTextSizeSp(label))
+        btn.setPadding(dp(5), 0, dp(5), 0)
+        btn.text = label
+        val lp = android.widget.GridLayout.LayoutParams(
+            android.widget.GridLayout.spec(index % 4), android.widget.GridLayout.spec(index / 4)
+        )
+        lp.width = dp(56)
+        lp.height = dp(56)
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3))
+        grid.addView(btn, lp)
+        return btn
+    }
+
+    // One button per raw IR code 1..81, so that it reads top to bottom, then
+    // continues in the next column. A code that has a button of its own on the
+    // remote has the same label here; others show the bare code, zero-padded
+    // for a uniform width and in italics to tell them apart. Plain click
+    // listeners, since the grid is always collapsed when the remote appears
+    // and so can't be hit by the second half of a double tap.
+    private fun buildCustomGrid() {
         for (code in 1..81) {
-            val idx = code - 1
-            val mappedLabel = customGridLabels[code]
-            val label = mappedLabel ?: "%02d".format(code)
-            val btn = Button(this)
-            btn.background = getDrawable(R.drawable.ir_button_bg)
-            btn.setTextColor(android.graphics.Color.WHITE)
-            btn.isAllCaps = false
-            btn.setTypeface(
-                btn.typeface,
-                if (mappedLabel != null) android.graphics.Typeface.BOLD else android.graphics.Typeface.BOLD_ITALIC
-            )
-            btn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, customGridTextSizeSp(label))
-            btn.setPadding(dp(5), 0, dp(5), 0)
-            btn.text = label
-            btn.tag = code.toString()
-            val lp = android.widget.GridLayout.LayoutParams(
-                android.widget.GridLayout.spec(idx % 4), android.widget.GridLayout.spec(idx / 4)
-            )
-            lp.width = dp(56)
-            lp.height = dp(56)
-            lp.setMargins(dp(3), dp(3), dp(3), dp(3))
-            btn.layoutParams = lp
-            btn.setOnClickListener { sendIr(code.toString()) }
-            customGrid.addView(btn, lp)
+            val label = remoteConfig.labelForCode(code)
+            addGridButton(customGrid, code - 1, label ?: "%02d".format(code), italic = label == null)
+                .setOnClickListener { sendIr(code.toString()) }
         }
+    }
+
+    // Buttons that a remote of the user's own defines in addition to the
+    // default ones, which have their places in the layout.
+    private fun buildExtraGrid() {
+        val default = RemoteStore.default(this).buttons
+        val extra = remoteConfig.buttons.values.toList()
+            .zip(remoteConfig.buttons.keys)
+            .filter { (button, id) -> id !in default && button.steps.isNotEmpty() }
+        extra.forEachIndexed { i, (button, _) ->
+            setRemoteClickListener(addGridButton(extraGrid, i, button.label, italic = false)) { runSteps(button.steps) }
+        }
+        extraGrid.visibility = if (extra.isEmpty()) View.GONE else View.VISIBLE
     }
 
     // Toggles customGrid's own visibility -- see its layout comment for why
@@ -1459,94 +1501,38 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         view.setOnClickListener { if (isLikelyDoubleTapOnFreshRemote()) resetZoom() else action() }
     }
 
+    private val defaultLabels by lazy { RemoteStore.default(this).buttons.mapValues { it.value.label } }
+
+    // Gives the buttons in the layout their labels and actions.
     private fun wireIrButtons(view: android.view.View) {
         if (view is Button) {
-            val tag = view.tag as? String
-            if (tag != null) setRemoteClickListener(view) { sendIr(tag) }
+            val button = remoteConfig.buttons[view.tag as? String] ?: return
+            // Hidden, but keeps its place, so that the others don't move.
+            view.visibility = if (button.steps.isEmpty()) View.INVISIBLE else View.VISIBLE
+            // An empty label is that of the aspect ratio button, which shows
+            // the current one: see applyAspectRatio().
+            if (button.label.isNotEmpty()) {
+                view.text = button.label
+                // The sizes in the layout are for the default labels.
+                if (button.label != defaultLabels[view.tag]) {
+                    view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, labelSizeSp(button.label))
+                }
+            }
+            setRemoteClickListener(view) { runSteps(button.steps) }
         } else if (view is android.view.ViewGroup) {
             for (i in 0 until view.childCount) wireIrButtons(view.getChildAt(i))
         }
     }
 
-    // Lets a physical/Bluetooth keyboard drive the remote, mirroring
-    // ABCryptobox_Remote.html's own keyMap (keycode -> IR value) rather than
-    // inventing a separate mapping. Keys not in the map (volume, back, etc.)
-    // fall through to the normal Activity handling untouched.
-    private fun irCodeForKeyEvent(event: KeyEvent): Int? {
-        // Some remotes that present themselves as a USB/BT keyboard have no
-        // physical Shift key at all, using Caps Lock to send the uppercase
-        // R/G/B/Y (etc.) letters instead -- treat that the same as Shift for
-        // the letters below, since the intent (the "shifted" button) is the
-        // same either way.
-        val shift = event.isShiftPressed || (event.metaState and KeyEvent.META_CAPS_LOCK_ON) != 0
-        return when (event.keyCode) {
-            KeyEvent.KEYCODE_0 -> 18
-            KeyEvent.KEYCODE_1 -> 9
-            KeyEvent.KEYCODE_2 -> 10
-            KeyEvent.KEYCODE_3 -> 11
-            KeyEvent.KEYCODE_4 -> 12
-            KeyEvent.KEYCODE_5 -> 13
-            KeyEvent.KEYCODE_6 -> 14
-            KeyEvent.KEYCODE_7 -> 15
-            KeyEvent.KEYCODE_8 -> 16
-            KeyEvent.KEYCODE_9 -> 17
-            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_DPAD_CENTER -> 42
-            KeyEvent.KEYCODE_DPAD_RIGHT -> 41
-            KeyEvent.KEYCODE_DPAD_LEFT -> 40
-            KeyEvent.KEYCODE_DPAD_UP -> 38
-            KeyEvent.KEYCODE_DPAD_DOWN -> 39
-            KeyEvent.KEYCODE_PAGE_UP -> 44
-            KeyEvent.KEYCODE_PAGE_DOWN -> 43
-            // The physical/remote Menu key itself -- same IR code as the
-            // M-key fallback below, but handled as its own case since it
-            // also needs long-press tracking (see onKeyDown/onKeyLongPress).
-            KeyEvent.KEYCODE_MENU -> 33
-            // M/m and G/g are each two different buttons depending on shift,
-            // exactly like the reference keyMap's 'M'/'m' and 'G'/'g' entries.
-            KeyEvent.KEYCODE_M -> if (shift) 8 else 33 // Mute / Menu
-            KeyEvent.KEYCODE_G -> if (shift) 75 else 35 // Vmod (green) / Guide
-            KeyEvent.KEYCODE_S -> if (!shift) 64 else null // Sat
-            KeyEvent.KEYCODE_F -> if (!shift) 63 else null // Fav
-            KeyEvent.KEYCODE_I -> if (!shift) 46 else null // Info
-            KeyEvent.KEYCODE_X -> if (!shift) 36 else null // Exit
-            KeyEvent.KEYCODE_L -> if (!shift) 21 else null // Last (this box's own "back")
-            // Android's own naming here is a frequent trap: KEYCODE_DEL is
-            // actually the Backspace key (deletes backward), and the key
-            // labeled "Delete"/"Del" on a PC keyboard sends
-            // KEYCODE_FORWARD_DEL instead. Both map to Exit here regardless
-            // -- confirmed in practice that at least one real hardware
-            // remote's "Del"-labeled button issues plain KEYCODE_DEL, not
-            // KEYCODE_FORWARD_DEL as a PC keyboard's Delete key would.
-            KeyEvent.KEYCODE_FORWARD_DEL -> 36 // Del -> Exit, same as x
-            KeyEvent.KEYCODE_DEL -> 36 // Del (some remotes) -> Exit, same as x
-            KeyEvent.KEYCODE_P -> if (!shift) 1 else null // Power
-            KeyEvent.KEYCODE_R -> if (shift) 74 else null // Find (red)
-            KeyEvent.KEYCODE_Y -> if (shift) 76 else null // Txt (yellow)
-            KeyEvent.KEYCODE_B -> if (shift) 77 else null // Audio (blue)
-            // Dedicated colour keys some remotes have alongside (or instead
-            // of) the shifted letters above -- same codes either way.
-            KeyEvent.KEYCODE_PROG_RED -> 74
-            KeyEvent.KEYCODE_PROG_GREEN -> 75
-            KeyEvent.KEYCODE_PROG_YELLOW -> 76
-            KeyEvent.KEYCODE_PROG_BLUE -> 77
-            // Standard Android/Bluetooth media keys -> the same transport-
-            // controls codes the on-screen remote block uses.
-            KeyEvent.KEYCODE_MEDIA_PLAY -> 24
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> 26
-            // One physical toggle key, two separate IR codes on the box --
-            // picked Pause, since most remotes land on this key to pause a
-            // live/recorded stream more often than to resume one.
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> 26
-            KeyEvent.KEYCODE_MEDIA_STOP -> 25
-            KeyEvent.KEYCODE_MEDIA_REWIND -> 27
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> 28
-            KeyEvent.KEYCODE_MEDIA_RECORD -> 29
-            else -> null
-        }
-    }
+    // Some remotes that present themselves as a USB/BT keyboard have no
+    // physical Shift key at all, using Caps Lock to send the uppercase
+    // R/G/B/Y (etc.) letters instead -- treated the same as Shift, since the
+    // intent (the "shifted" button) is the same either way.
+    private fun isShifted(event: KeyEvent): Boolean =
+        event.isShiftPressed || (event.metaState and KeyEvent.META_CAPS_LOCK_ON) != 0
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        lastKeyDebugText = "key ${KeyEvent.keyCodeToString(keyCode).removePrefix("KEYCODE_")} ($keyCode)"
+        lastKeyDebugText = "key ${RemoteStore.keyName(keyCode)} ($keyCode)"
         // Checked before the repeatCount==0 gate below (unlike everything
         // else in this method) so holding an arrow key pans smoothly via the
         // system's own key auto-repeat, instead of requiring a fresh press
@@ -1568,98 +1554,34 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         if (event.repeatCount == 0) {
-            // Tab opens this app's own Settings directly -- a keyboard-only
-            // convenience key with no IR meaning of its own, unlike Menu
-            // below (which does have a real box IR code).
-            if (keyCode == KeyEvent.KEYCODE_TAB || keyCode == KeyEvent.KEYCODE_W) {
-                settingsButton.performClick()
-                return true
-            }
-            // Settings (the dedicated key some Android TV remotes have) has
-            // no box IR code of its own -- short press does nothing but arm
-            // long-press tracking (see onKeyLongPress, where the actual
-            // "open Settings" action lives, same as Menu's long-press).
-            if (keyCode == KeyEvent.KEYCODE_SETTINGS) {
-                event.startTracking()
-                return true
-            }
-            // A single physical/remote "Zoom" key cycles through the same
-            // pinch-zoom levels a touch gesture would reach (see
-            // onRootTouch/applyZoomPan) -- covers both the dedicated camera-
-            // style zoom key and Android TV remotes' picture-zoom-mode key,
-            // since there's no one standard "zoom button" keycode.
-            if (keyCode == KeyEvent.KEYCODE_ZOOM_IN || keyCode == KeyEvent.KEYCODE_TV_ZOOM_MODE ||
-                keyCode == KeyEvent.KEYCODE_Z) {
-                cycleZoom()
-                return true
-            }
-            // Dedicated "Zoom out" key, the same pinch-zoom levels in
-            // reverse -- see cycleZoomOut()'s own comment.
-            if (keyCode == KeyEvent.KEYCODE_ZOOM_OUT) {
-                cycleZoomOut()
-                return true
-            }
-            // Same as tapping the video: toggles the remote/top bar and
-            // requests a resync. Also arms long-press tracking -- holding C
-            // brings the remote up in D-pad-navigable mode instead (see
-            // onKeyLongPress), same as long-pressing OK.
-            if (keyCode == KeyEvent.KEYCODE_C) {
-                event.startTracking()
-                onTap()
-                return true
-            }
-            // TV_TELETEXT also brings the remote up, but in D-pad-navigable
-            // mode (same as long-pressing OK -- see onLongPressShowRemote)
-            // rather than plain onTap()'s mode: on hardware where long-press
-            // detection doesn't fire reliably, this is the only other
-            // reachable way to get a navigable remote.
-            if (keyCode == KeyEvent.KEYCODE_TV_TELETEXT) {
-                onLongPressShowRemote()
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_A || keyCode == KeyEvent.KEYCODE_CAPTIONS) {
-                cycleAspectRatio()
-                return true
-            }
-            // Dedicated channel keys some remotes have, same as the on-screen
-            // remote's own quick-channel buttons (see nextChannel/previousChannel).
-            if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP) {
-                nextChannel()
-                return true
-            }
-            if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN) {
-                previousChannel()
-                return true
-            }
             // While the on-screen remote is up in D-pad-navigable mode (see
             // showControls/onLongPressShowRemote), D-pad/OK presses are
             // meant to move focus between its buttons / click the focused
-            // one -- not also fire the same codes as IR commands behind the
+            // one -- not also do what they're assigned to behind the
             // scenes. Leaving this unconsumed here lets super.onKeyDown()
             // (and whichever Button currently has focus) handle it instead.
             val isDpadNavKey = keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                 keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
                 keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
             if (!(isDpadNavKey && remoteIsDpadNavigable())) {
-                val code = irCodeForKeyEvent(event)
-                if (code != null) {
-                    // DPAD_CENTER/ENTER/MENU send their short-press IR code
-                    // immediately here either way, but also need to arm the
-                    // framework's own long-press tracking (see
-                    // onKeyLongPress) -- returning true without calling
-                    // startTracking() on the initial down event would
-                    // otherwise leave the long-press timeout permanently
-                    // unarmed, since KeyEvent.dispatch() only starts
-                    // tracking a key when the handler that consumed its
-                    // first down event explicitly asked it to.
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
-                        keyCode == KeyEvent.KEYCODE_MENU) {
-                        event.startTracking()
-                    }
-                    sendIr(code.toString())
+                val name = RemoteStore.keyName(keyCode)
+                val steps = remoteConfig.key(name, isShifted(event))
+                val hasLongPress = remoteConfig.key(name, isShifted(event), long = true) != null
+                if (steps != null || hasLongPress) {
+                    // Has to be asked for on the first down event, or
+                    // onKeyLongPress() is never called. The short press is
+                    // done right away regardless: waiting to see which one
+                    // it is would delay every ordinary press.
+                    if (hasLongPress) event.startTracking()
+                    if (steps != null) runBinding(steps)
                     return true
                 }
             }
+        } else if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            remoteConfig.key(RemoteStore.keyName(keyCode), isShifted(event)) != null) {
+            // Held after being assigned to something else: must not start
+            // changing the device's own volume.
+            return true
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -1668,31 +1590,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         irGrid.visibility == android.view.View.VISIBLE &&
             (irGrid as ViewGroup).descendantFocusability == ViewGroup.FOCUS_BEFORE_DESCENDANTS
 
-    // Long-pressing OK (or C) brings the remote forward -- an easy, always-
-    // present way to do that on an Android TV remote, which typically has
-    // only a D-pad, OK, Back, Home and a numeric keypad, none of the other
-    // keys this app maps (letters, Tab, etc.) on a full keyboard. A short
-    // press of OK still sends the box's own OK code immediately either way
-    // (see onKeyDown above; C's short press toggles the remote via onTap()
-    // instead); this just additionally triggers once the system's own
-    // long-press timer fires if the key is held, same as a long-press on
-    // Home/Back elsewhere in Android.
-    //
-    // Long-pressing Menu or Settings opens this app's own Settings instead
-    // -- Menu's short press sends the box's own Menu IR code either way
-    // (see onKeyDown/irCodeForKeyEvent), same relationship as OK above;
-    // Settings has no box IR code at all, so its short press does nothing.
+    // By default, long-pressing OK (or C) brings the remote forward -- an easy,
+    // always-present way to do that on an Android TV remote, which typically
+    // has only a D-pad, OK, Back, Home and a numeric keypad, none of the other
+    // keys a full keyboard has.
     override fun onKeyLongPress(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
-            keyCode == KeyEvent.KEYCODE_C) {
-            onLongPressShowRemote()
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_SETTINGS) {
-            settingsButton.performClick()
-            return true
-        }
-        return super.onKeyLongPress(keyCode, event)
+        val steps = remoteConfig.key(RemoteStore.keyName(keyCode), isShifted(event), long = true)
+            ?: return super.onKeyLongPress(keyCode, event)
+        runBinding(steps)
+        return true
     }
 
     // Cycles 2x -> 3x -> 4x -> back to unzoomed, picking the next step up
@@ -1732,8 +1638,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
     // reference server's own multi-code macro handling (e.g. its "555"
     // quick-channel button), which sends each code as a separate keypress
     // rather than one combined command.
-    private fun sendIr(value: String) {
-        val c = client ?: return
+    //
+    // [then] runs on the main thread once everything is sent, unless the
+    // player has been left in the meantime.
+    private fun sendIr(value: String, then: (() -> Unit)? = null) {
+        fun done() {
+            if (then != null) runOnUiThread { if (isInForeground) then() }
+        }
+        val c = client ?: return done()
         // The one choke point every IR send (hardware key, on-screen
         // button, swipe-driven channel change) already goes through --
         // see enterOrExtendControlMode()'s own comment.
@@ -1744,11 +1656,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
             // splits it itself and paces multi-code macros server-side, so
             // there's no need for the per-code delay loop the direct-to-box
             // path below uses.
-            Thread { c.sendHttpIrCommand(value) }.start()
+            Thread {
+                c.sendHttpIrCommand(value)
+                done()
+            }.start()
             return
         }
         val codes = value.split(",").mapNotNull { it.trim().toIntOrNull() }
-        if (codes.isEmpty()) return
+        if (codes.isEmpty()) return done()
         val rccode = AppSettings.load(this).videoSource ?: 1
         Thread {
             try {
@@ -1763,6 +1678,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                 // than relying solely on the callee never throwing.
                 android.util.Log.e("SlingboxPlayer", "sendIr failed", e)
             }
+            done()
         }.start()
     }
 
@@ -1831,7 +1747,8 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         syncStatusVisibility()
         if (dpadFocus) {
             (irGrid as ViewGroup).descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-            aspectButton.requestFocus()
+            // Can be hidden by a remote of the user's own.
+            if (!aspectButton.requestFocus()) irGrid.requestFocus()
         }
         scheduleHideControls()
     }
@@ -2061,6 +1978,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         super.onPause()
+        isInForeground = false
         uiHandler.removeCallbacks(debugTick)
         uiHandler.removeCallbacks(reloginRunnable)
         if (!(settingsPending && running)) {
@@ -2070,6 +1988,7 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onResume() {
         super.onResume()
+        isInForeground = true
         applyFullscreen()
         applyAspectRatio()
         applyDebugVisibility()
@@ -2229,16 +2148,6 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.translationY = panY
     }
 
-    private fun nextChannel() {
-        toast("Channel +")
-        sendIr("4")
-    }
-
-    private fun previousChannel() {
-        toast("Channel -")
-        sendIr("5")
-    }
-
     // Replaces a plain click listener on rootFrame, since detecting "this drag
     // started in an edge strip" needs raw touch events, not just a click
     // callback. A drag that starts in either edge strip is consumed entirely
@@ -2384,19 +2293,15 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
                         recordTapUp(event.x, event.y)
                         onTap()
                     } else if (Math.max(Math.abs(dx), Math.abs(dy)) >= swipeThresholdPx) {
-                        // Any of the four directions works, grouped into two
-                        // actions: up or right = next channel, down or left =
-                        // previous -- whichever axis moved further decides
-                        // which pair is meant. IR 4/5 are the box's own
-                        // dedicated channel-up/down keys (ABCryptobox_Remote.
-                        // html's hidden duplicate block labels them "chup"/
-                        // "chdown"), not the Pg+/Pg- (44/43) keypad buttons,
-                        // which page an on-screen EPG grid instead.
-                        if (Math.abs(dx) > Math.abs(dy)) {
-                            if (dx > 0) nextChannel() else previousChannel()
+                        // Whichever axis moved further decides. By default,
+                        // up or right is the next channel, down or left the
+                        // previous one.
+                        val swipe = if (Math.abs(dx) > Math.abs(dy)) {
+                            if (dx > 0) "SWIPE_RIGHT" else "SWIPE_LEFT"
                         } else {
-                            if (dy < 0) nextChannel() else previousChannel()
+                            if (dy < 0) "SWIPE_UP" else "SWIPE_DOWN"
                         }
+                        remoteConfig.key(swipe)?.let { runBinding(it) }
                     }
                 }
                 volumeDragActive = false
@@ -2513,11 +2418,14 @@ class PlayerActivity : Activity(), SurfaceHolder.Callback {
         val dm = resources.displayMetrics
         val cw = dm.widthPixels
         val ch = dm.heightPixels
-        aspectButton.text = when (s.aspectRatio) {
-            "16:9" -> "16:9"
-            "4:3" -> "4:3"
-            "zoom" -> "ZOOM"
-            else -> "[]"
+        // Unless it has been given a fixed label.
+        if (remoteConfig.buttons["aspect"]?.label.isNullOrEmpty()) {
+            aspectButton.text = when (s.aspectRatio) {
+                "16:9" -> "16:9"
+                "4:3" -> "4:3"
+                "zoom" -> "ZOOM"
+                else -> "[]"
+            }
         }
         if (cw <= 0 || ch <= 0) return
         val lp = when (s.aspectRatio) {

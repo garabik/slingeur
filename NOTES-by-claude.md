@@ -152,6 +152,14 @@ A capture taken against a real ProHD box and inspected with `ffprobe`/
   choice, controlling mode, fullscreen, clock, debug messages) is a single shared
   `Snapshot`. An existing single-box install's legacy flat keys get migrated
   into one box automatically the first time this runs.
+- `RemoteConfig.kt` — what the on-screen buttons, keys and swipes do, parsed
+  from plain text. The built-in assignments are such a text themselves,
+  `res/raw/default_remote.txt`, also exported as the template for users' own;
+  those are applied on top of it. The layout only refers to buttons by name
+  (`android:tag`). No Android dependencies, so it can be tested on a desktop.
+- `RemoteStore.kt` — users' own remotes, text files in the app's private
+  storage. A box refers to one by name (`SlingboxProfile.remoteName`).
+- `RemotesActivity.kt` — their import, export and removal.
 - `MainActivity.kt` — box picker + Play.
 - `SettingsActivity.kt` — active box's stream parameters (quick-access edit,
   writes back via `AppSettings.updateActiveBox`) + shared player

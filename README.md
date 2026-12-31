@@ -84,6 +84,8 @@ platform SDK, nothing extra to fetch. Built APK ends up at
    fullscreen, clock, debug line). Back cancels without saving.
 5. **Manage Slingboxes**: add/remove boxes, edit connection details and
    per-box stream parameters.
+6. **Manage remotes**: import, export or remove your own remotes, see
+   [Custom remotes and keys](#custom-remotes-and-keys).
 
 ## Keyboard bindings
 
@@ -136,7 +138,45 @@ Pressing a key, tapping or swiping the screen switches to a "Controlling" mode
 lowest possible latency. This mode reverts to normal after 5 seconds of
 inactivity. See *Controlling mode* below to change this.
 
-Keyboard mapping is hardwired in `app/src/main/java/app/retro/slingeur/PlayerActivity.kt`
+All of this (except for Back, Home and the special meaning of the arrow keys and
+OK described above) can be changed:
+
+## Custom remotes and keys
+
+What the on-screen buttons, keys and swipes do is described by a plain text file,
+a *remote*. To make your own:
+
+1. In *Manage remotes*, export the default one. It explains how it is written, and
+   lists the names of all the buttons, keys and actions.
+2. Edit a copy. It only needs the lines you want to change.
+3. Import it in *Manage remotes*. Lines with mistakes are reported and skipped.
+4. Choose it for your Slingbox in *Manage Slingboxes*. Each Slingbox can have a
+   different one, since the IR codes depend on the receiver connected to it.
+
+For example:
+
+```ini
+[buttons]
+# another IR code, the label stays
+mute = 20
+# another label, the code stays
+menu = "HOME"
+# hide a button
+green = none
+# a new button, sending two codes
+netflix = "NFLX" 33,42
+# switch the receiver off, then quit
+power = "OFF" 1,@quit
+
+[keys]
+N = netflix
+shift+N = mute
+long+I = settings
+SWIPE_LEFT = last
+```
+
+To find out what a key is called, turn on *Show debug messages* in the settings
+and press it in the player.
 
 ## Settings
 
